@@ -1,133 +1,404 @@
 # TronAddressGen
 
-安全、高性能、可独立验证的 **TRON（波场）靓号地址生成器**（C++17 / OpenCL GPU / 多线程 CPU）。
+**安全、高性能、可独立验证的 TRON（波场）靓号地址生成器**（C++17 · OpenCL GPU · 多线程 CPU）。
 
-## 核心特性
+本项目在原始 `profanity` / `TronAddressGen` 架构基础上完成了面向生产与资产安全标准的全面工程重构与安全加固：**采用操作系统级密码学安全随机数（OS CSPRNG）与三阶段公私钥分离搜索架构**（基础私钥不进入 GPU 显存），实现 GPU 命中结果的**主机 CPU 强制独立复核**，修复 10 位后缀漏检、Base58 栈越界与 256 位偏移进位缺陷，引入 secp256k1 快速模归约、融合 OpenCL 内核与数学无损前后缀预过滤，并补齐了多线程原生 CPU 后端、跨平台 CMake/VS2022 构建与全量自动化测试体系。
 
-- **真实 TRON 地址派生与校验**：严格遵循 `私钥 -> secp256k1 非压缩公钥 -> Keccak-256（0x01 填充）-> 后 20 字节 -> 0x41 主网前缀 -> 双 SHA-256 校验和 -> Base58Check 34 位地址`。
-- **三阶段公私钥分离安全架构**（默认推荐）：
-  1. **阶段 1（离线）**：使用操作系统级 CSPRNG（Windows `BCryptGenRandom` / Linux `getrandom` / macOS `SecRandomCopyBytes`）与拒绝采样生成基础密钥对 `(k0, P0)`，基础私钥仅留存离线本地。
-  2. **阶段 2（GPU / CPU 搜索）**：仅传入基础公钥 `P0` 与公开偏移量 `s`（`P = P0 + s × G`），**基础私钥永不进入 GPU 显存**；每条命中均由主机侧 CPU 独立重新派生并复核，不一致立即报错中止。
-  3. **阶段 3（离线还原）**：在可信离线环境计算 `k = (k0 + s) mod n`，独立重新派生 TRON 地址并与搜索结果比对，完全一致才允许显式导出私钥（`0600` 权限、禁止覆盖已有文件、内存可靠清零）。
-- **完整匹配能力**：
-  - 支持 1–10 位前缀、1–10 位后缀（已彻底修复原版 10 位后缀漏检第 10 位与 Base58 栈越界问题）。
-  - 支持单规则内 **前缀 AND 后缀**、多规则间 **OR**（上限 256 条，使用 `uint32_t` 防止 `cl_uchar` 溢出）。
-  - 支持 `--matching`（34 位地址/模板/文件）、`--prefix`、`--suffix`、可重复 `--rule PREFIX:SUFFIX`、`--case-insensitive`、`--strict-address`。
-  - 自动兼容 CRLF / LF / UTF-8 BOM、忽略空行与 `#`/`//` 注释、自动去重，并拦截非法 Base58 字符（`0`/`O`/`I`/`l`）与波场主网数学不可达前缀（超出 `T9yD14Nj...`–`TYsbWxNn...` 范围）。
-- **高性能 OpenCL GPU 与无 GPU 回退**：
-  - secp256k1 快速模约简（`p = 2^256 - (2^32 + 977)`）、融合 `profanity_iterate_tron` 内核（消除全局内存往返）、`__constant` 常量表 + 16 字滚动 SHA-256、32 位 limb Base58 编码。
-  - **数学无损快速预过滤**：前缀规则在双 SHA-256 前执行 Top-64 位区间预过滤；后缀规则在 Base58 前执行 `mod 3364 (= 58^2)` 点积预过滤（跳过 98.28%–99.97% 的完整 Base58 编码）。
-  - 每张设备独立线程调度（避免 OpenCL 回调死锁）、全句柄 RAII 零泄漏、内容寻址内核缓存（自动校验驱动/设备/参数/源码哈希，失效自动回退重编）。
-  - 内置 `--auto-tune` 实测自动调优、`--benchmark` / `--bench-sweep` 独立基准测试、`--self-test` 内置交叉自检，以及无 GPU 时自动回退的多线程 CPU 后端。
-- **完全离线无联网**：永久移除并禁用 `--post` 网络上报，零网络库依赖，附带自动化无联网安全审计脚本 `tests/audit_no_network.py`。
+> **离线与零联网声明**：本程序强制完全本地离线运行，不包含任何网络请求、遥测或私钥上传逻辑，旧版 `--post` 参数已永久禁用，源码与编译产物均通过零网络库依赖自动化审计。
 
-## 编译说明
+---
 
-### Linux / macOS（CMake + C++17）
+## 目录
 
-Linux 依赖 OpenCL 开发头文件与 ICD（无 OpenCL 时自动降级构建纯 CPU 版本）：
+- [改版核心升级一览](#改版核心升级一览)
+- [密码学原理与三阶段安全架构](#密码学原理与三阶段安全架构)
+- [核心功能特性](#核心功能特性)
+- [项目目录结构](#项目目录结构)
+- [多平台编译与部署](#多平台编译与部署)
+- [快速上手](#快速上手)
+- [完整命令行参数速查](#完整命令行参数速查)
+- [实测性能与验证状态](#实测性能与验证状态)
+- [工程验收文档](#工程验收文档)
+- [安全使用须知与致谢](#安全使用须知与致谢)
+
+---
+
+## 改版核心升级一览
+
+| 维度 | 原始版本 | 改版升级后 |
+| --- | --- | --- |
+| **私钥随机源** | `std::random_device + std::mt19937_64`（伪随机引擎），无群阶校验，Debug 曾硬编码种子 | 跨平台 OS CSPRNG（Windows `BCryptGenRandom` / Linux `getrandom` / macOS `SecRandomCopyBytes`）+ `1 ≤ k < n` 拒绝采样，失败即中止不降级 |
+| **密钥暴露面** | 单阶段直搜，完整 256 位私钥直接传入 GPU 显存与命令队列 | **默认三阶段公私钥分离**：GPU 仅接触基础公钥 `P0` 与公开偏移 `s`；离线还原 `k = (k0 + s) mod n`；旧模式须显式 `--unsafe-direct-key` |
+| **私钥输出与落盘** | 控制台直接打印完整明文私钥、无权限保护、无内存清零 | 默认隐藏私钥（脱敏显示），仅显式 `--export-key` 导出，POSIX `0600` / Windows 限权独占写入、禁止覆盖已有密钥文件、退出时 `secureZero` 清零 |
+| **命中正确性复核** | 无独立复核，直接信任 GPU 输出与有缺陷的 256 位进位逻辑 | 修复 256 位偏移进位错误；**每条 GPU/CPU 命中均经主机独立重新派生复核**，不一致立即报错中止输出 |
+| **10 位后缀与内存安全** | 循环 `i > 10` 实际只比对 9 位；Base58 `digits[32]` / `addr[34]` 存在栈越界写 | 修复 1–10 位全长度前后缀精确匹配，改用安全 32 位 limb Base58（`digits[36]` / `out[40]`），新增植入 10 位前后缀及 9/10 负向回归测试 |
+| **匹配规则引擎** | 仅支持简单 34 位字符串，`cl_uchar` 规则计数超 255 溢出，无 Base58Check 校验 | 支持 `--prefix`/`--suffix`/`--rule PREFIX:SUFFIX`/`--matching`/规则文件、CRLF/LF/BOM/注释/去重、Base58Check 校验、不可达主网前缀拦截、256 条规则上限防溢出 |
+| **OpenCL 稳定性与性能** | 原始句柄多处泄漏、回调易死锁、3 内核显存往返、无预过滤、缓存缺少版本校验 | 全句柄 RAII 零泄漏、每设备独立线程调度、初始化后同步栅栏、secp256k1 快速模归约、融合 `profanity_iterate_tron` 内核、两级无损预过滤、SHA-256 内容寻址缓存自动回退 |
+| **硬件适配与调优** | 仅支持 OpenCL GPU，无自动调优与基准测试，仅提供 Windows VS 工程 | 新增 `--list-devices`、`--auto-tune`、`--benchmark` / `--bench-sweep`、**多线程原生 C++ CPU 后端**（无 GPU 自动回退），同时支持 **CMake（Linux/macOS/Windows）+ VS2022** |
+| **测试与审计体系** | 无单元测试、无交叉验证、残余 `--post` 参数 | 内置 `--self-test`（29 项）、C++ 单元与 `libsecp256k1`/OpenSSL 3 交叉验证（43 项）、CLI E2E（31 项）、无联网安全审计脚本 |
+
+---
+
+## 密码学原理与三阶段安全架构
+
+### 1. TRON 主网地址派生链路
+
+严格遵守波场官方规范（注意 TRON 使用 **Keccak-256 `0x01` 填充**，而非标准 NIST SHA3-256 `0x06` 填充）：
+
+```text
+私钥 k (1 <= k < n)
+  └─> secp256k1 标量乘法 ──> 非压缩公钥 P = (X || Y) [64 字节]
+        └─> Keccak-256(X || Y) ──> 取末尾 20 字节 (hash20)
+              └─> 拼接主网版本字节 0x41 ──> payload21 [21 字节]
+                    └─> checksum = SHA-256(SHA-256(payload21))[0..3] [4 字节]
+                          └─> Base58Encode(payload21 || checksum) ──> 34 位 TRON 地址 (T...)
+```
+
+### 2. 三阶段公私钥分离流程（默认安全模式）
+
+借鉴 `1inch/1miner` 的公私钥分离思想，并针对 TRON 与多设备偏移量分区完成完整工程实现：
+
+```text
+┌───────────────────────────┐        仅拷贝公开文件 base_pub.json        ┌───────────────────────────────────┐
+│   阶段 1：可信离线环境     │ ───────────────────────────────────────> │     阶段 2：GPU / CPU 搜索节点     │
+│  --keygen (OS CSPRNG)     │                                          │  仅加载 P0，基础私钥永不进 GPU     │
+│  生成 k0 (0600) 与 P0=k0*G │                                          │  计算 P = P0 + s*G (设备槽位互斥)  │
+└─────────────┬─────────────┘                                          │  每条命中经主机 CPU 独立复核     │
+              │                                                        └─────────────────┬─────────────────┘
+              │ base_key.json 留在本地                                                    │ 仅带回公开结果 hits.jsonl
+              ▼                                                                          ▼
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                        阶段 3：可信离线环境 (--recover)                                   │
+│  计算 k = (k0 + s) mod n ──> 拒绝 k == 0 ──> 双路径验证 k*G == P0 + s*G 且地址完全一致 ──> 显式 --export-key │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+关键安全设计：
+- **多设备偏移互斥分区**：每个设备 `deviceIndex` 使用独立 256 位高槽位偏移种子（高 16 位清零保证搜索空间严格 `< 2^240 < n`），彻底避免多卡重复搜索与 256 位加法溢出。
+- **误传私钥拦截**：阶段 2 加载 `--pub-file` 时自动检测是否包含 `private_key_hex`，防止用户误将私钥文件拷贝或传给 GPU 搜索端。
+- **强制独立复核**：阶段 2 的每条 GPU 命中结果均由主机侧独立 C++ 椭圆曲线 + Keccak-256 + 双 SHA-256 + Base58Check 链路重新派生并比对哈希、规则与校验和；阶段 3 离线还原时再次执行双路径复核，任何不一致立即中止并拒绝导出私钥。
+
+---
+
+## 核心功能特性
+
+### 1. 完整 TRON 匹配规则引擎
+- **长度与边界**：精确支持 **1–10 位前缀** 与 **1–10 位后缀**（均经过 1/5/6/9/10 位及单字符翻转边界测试）。
+- **组合语义清晰**：
+  - 单条规则内为 **前缀 AND 后缀**（如 `--rule TA8:888888` 要求同时满足 `TA8` 开头且 `888888` 结尾）；
+  - 多条规则间为 **OR**（命中任意一条即输出并标注对应规则编号）；
+  - 支持最多 **256 条**并发规则（使用 `uint32_t` 计数，彻底消除原版 `cl_uchar` 溢出回绕）。
+- **规则文件健壮解析**：自动兼容 Windows CRLF / Unix LF 与 UTF-8 BOM，自动忽略空行及 `#` / `//` 注释并去重。
+- **合法性与可达性校验**：
+  - 拒绝非法 Base58 字符（`0`、`O`、`I`、`l`）；
+  - 拒绝数学上不可达的波场主网前缀（合法 25 字节 `0x41...` 地址范围严格位于 `T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb` 至 `TYsbWxNnyTgsZaTFaue9hqpxkU3Fkco94a`，例如 `T111`、`T999`、`TZaa` 会被立即拦截并给出提示）；
+  - 对 `--matching` 中的 34 位地址支持 Base58Check 校验（默认对合法 Base58 靓号模板给出告警兼容，开启 `--strict-address` 则严格校验和拦截）。
+
+### 2. GPU / CPU 高性能计算与工程化特性
+- **OpenCL 内核级优化**：
+  - secp256k1 素域快速模归约（利用 $p = 2^{256} - (2^{32} + 977)$ 折叠高位），大幅降低批量模逆耗时；
+  - 融合 `profanity_iterate_tron` 内核，省去独立评分内核启动与整批 20 字节哈希的全局显存读写往返；
+  - `__constant` 常量表 + 16 字滚动寄存器双 SHA-256，结合 32 位 limb 安全 Base58 编码；
+  - **两级数学无损预过滤**：前缀规则在双 SHA-256 之前执行 `0x41 || hash20[0..6]` Top-64 区间过滤；后缀规则在 Base58 之前执行 25 字节常量加权 `mod 3364 (= 58^2)` 点积过滤（跳过 98.28%–99.97% 完整 Base58 计算，经随机测试 0 漏报）。
+- **多设备调度与可靠性**：
+  - 全 OpenCL 句柄 RAII 封装（`cl_context` / `cl_program` / `cl_kernel` / `cl_command_queue` / `cl_mem` / `cl_event`）；
+  - 每设备独立主机工作线程 + 初始化后同步栅栏 + 末轮排空复核，消除驱动回调死锁与多卡计时偏斜；
+  - 原子 256 槽多命中缓冲区与精确 `--quit-count` 控制；
+  - 支持 `SIGINT` / `SIGTERM`（Ctrl+C）优雅中断退出。
+- **智能内核二进制缓存**：基于 GPU 厂商、设备名、驱动版本、OpenCL 版本、内核版本号、编译宏参数与完整源码计算 SHA-256 缓存键；驱动升级、参数变更或缓存损坏时自动告警并安全回退至源码重新编译。
+- **硬件检测、自动调优与基准测试**：提供 `--list-devices`、`--auto-tune`（基于实测吞吐逐卡选优）以及 `--benchmark` / `--bench-sweep`（展示初始化耗时、事件级核函数耗时与多组参数对比）。
+- **多线程原生 C++ CPU 后端**：基于 256 宽 Montgomery 批量求逆与同款无损预过滤，支持 `--backend cpu --threads N`，且在 `--backend auto` 未发现 GPU 时自动回退运行。
+
+---
+
+## 项目目录结构
+
+```text
+TronAddressGen/
+├── CMakeLists.txt                # 跨平台构建配置（Linux / macOS / Windows，支持纯 CPU 与 CTest）
+├── TronAddressGen.sln            # Visual Studio 2022 解决方案
+├── TronAddressGen.vcxproj(.filters) # Visual Studio 2022 工程配置（C++17 / UTF-8 / bcrypt.lib）
+├── profanity.cpp / help.hpp      # CLI 主入口、信号处理、参数校验与工作流分发
+├── ArgParser.hpp                 # RAII 严格命令行解析器（支持 --flag=value、防负数/垃圾字符/重复参数）
+├── CryptoSecure.hpp / .cpp       # 跨平台 OS CSPRNG、secureZero、RAII 密钥容器、0600 独占写盘与日志脱敏
+├── Secp256k1.hpp / .cpp          # 256 位大数、secp256k1 域/群阶运算、点乘、批量求逆与设备偏移分区
+├── TronAddress.hpp / .cpp        # 独立 Keccak-256、SHA-256、Base58Check、地址校验与前缀 Top-64 边界
+├── KeyWorkflow.hpp / .cpp        # 三阶段密钥管理（--keygen / JSONL 公开记录 / --recover 离线还原与导出）
+├── Mode.hpp / .cpp               # TRON 匹配规则解析、去重、校验与两级预过滤元数据生成
+├── OpenCLUtils.hpp / .cpp        # OpenCL 全句柄 RAII、安全设备枚举、版本兼容队列与 SHA-256 缓存管理
+├── CLMemory.hpp                  # RAII OpenCL 缓冲区封装与严格错误码检查
+├── Dispatcher.hpp / .cpp         # 多 GPU OpenCL 调度器、CPU 强制复核、自动调优与事件基准测试
+├── CpuSearcher.hpp / .cpp        # 多线程原生 C++ CPU 搜索后端（256 宽批量求逆）
+├── SelfTest.hpp / .cpp           # 内置 --self-test 密码学、匹配边界与 GPU/CPU 交叉验证自检
+├── SpeedSample.hpp / .cpp        # 微秒级滑动窗口与累计速率统计（修复零毫秒除零问题）
+├── kernel_keccak.hpp             # OpenCL Keccak-256 内核（优化 THETA/KHI）
+├── kernel_sha256.hpp             # OpenCL 双 SHA-256、32 位 limb Base58 与 mod 3364 预过滤内核
+├── kernel_profanity.hpp          # OpenCL 公钥初始化、secp256k1 快速模归约与融合搜索/交叉测试内核
+├── precomp.hpp / .cpp / types.hpp # 预计算倍点表与严格内存对齐共享数据结构
+├── tests/
+│   ├── test_suite.cpp            # 43 项 C++ 单元测试 + libsecp256k1/OpenSSL 3 交叉验证 + OpenCL 植入测试
+│   ├── test_cli_e2e.py           # 31 项 CLI 端到端全流程与安全边界测试
+│   └── audit_no_network.py       # 源码与二进制零联网、零弱随机数、全平台 CSPRNG 审计脚本
+└── docs/optimization/            # 完整工程验收文档（优化总结/安全审计/测试报告/性能基准/迁移指南）
+```
+
+---
+
+## 多平台编译与部署
+
+### 1. Linux（CMake + GCC / Clang）
+
+默认自动探测 OpenCL 开发库；若未安装 OpenCL，CMake 会自动切换为纯 CPU 后端编译：
 
 ```bash
-# Ubuntu / Debian（如无独立 GPU 可安装 pocl-opencl-icd 验证 OpenCL 路径）
-sudo apt-get install -y cmake g++ opencl-headers ocl-icd-opencl-dev
+# Ubuntu / Debian（按需安装 OpenCL 头文件与 ICD；无物理 GPU 时可安装 pocl-opencl-icd 验证 OpenCL）
+sudo apt-get update && sudo apt-get install -y cmake g++ opencl-headers ocl-icd-opencl-dev
+
+# 可选：安装第三方密码学库以启用测试套件中的独立交叉验证（主程序不依赖这些库）
+# sudo apt-get install -y libsecp256k1-dev libssl-dev
 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-仅编译纯 CPU 版本（不依赖 OpenCL SDK）：
+强制编译零 OpenCL 依赖的纯 CPU 版本：
 
 ```bash
 cmake -B build-cpu -DTRON_ENABLE_OPENCL=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cpu -j
 ```
 
-### Windows（Visual Studio 2022 或 CMake）
+### 2. Windows（Visual Studio 2022 或 CMake）
 
-1. 使用 **Visual Studio 2022** 打开 `TronAddressGen.sln`，选择 `Release | x64` 直接生成（工程已内置 `opencl_x64-windows` 头文件/库、C++17、`/utf-8` 与 `bcrypt.lib`）。
-2. 或使用 CMake：
-   ```powershell
-   cmake -B build -A x64
-   cmake --build build --config Release
-   ```
+- **方式 A（Visual Studio 2022，保留原始工作方式）**：
+  1. 双击打开 `TronAddressGen.sln`；
+  2. 将顶部配置切换为 `Release | x64`；
+  3. 点击“生成解决方案”（工程已预配置仓库内 `opencl_x64-windows` 头文件/库、C++17、`/utf-8` 与 `bcrypt.lib`）；
+  4. 在命令行中运行 `x64\Release\TronAddressGen.exe --help`（请从终端运行，不要直接双击）。
+- **方式 B（CMake + MSVC）**：
+  ```powershell
+  cmake -B build -A x64
+  cmake --build build --config Release
+  ```
+
+### 3. macOS（CMake + Clang）
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+> macOS 构建会自动链接系统 `Security` Framework（提供 `SecRandomCopyBytes`）与 `OpenCL` Framework；也可加 `-DTRON_ENABLE_OPENCL=OFF` 仅构建纯 CPU 版本。
+
+---
 
 ## 快速上手
 
-### 1. 运行内置密码学与 GPU/CPU 自检
+### 第一步：检测硬件与运行内置自检
 
 ```bash
+# 查看可用 OpenCL 设备（型号/显存/计算单元/驱动/OpenCL 版本）、CPU 核心数与系统 CSPRNG
+./build/TronAddressGen --list-devices
+
+# 运行内置密码学、1-10 位后缀边界、CPU 后端与 GPU/CPU 逐比特交叉验证自检
 ./build/TronAddressGen --self-test
-# 无独立 GPU 时可使用 --device-type all 检测 OpenCL CPU 设备
+# 无独立 GPU 时可使用 --device-type all 纳入 OpenCL CPU 设备
 ./build/TronAddressGen --self-test --device-type all
 ```
 
-### 2. 推荐三阶段安全流程（私钥不进入 GPU）
+### 第二步：推荐三阶段安全流程（私钥不接触 GPU）
 
 ```bash
-# 阶段 1：在可信离线机器生成基础密钥对（私钥文件自动设 0600，默认不在终端打印）
+# 【阶段 1】在可信离线机器生成基础密钥对
+# base_key.json 自动设 0600 权限且拒绝覆盖；终端默认不打印完整私钥
 ./build/TronAddressGen --keygen --key-out base_key.json --pub-out base_pub.json
 
-# 阶段 2：仅将 base_pub.json 拷贝至 GPU 机器执行搜索（仅输出公开地址与偏移量）
+# 【阶段 2】仅将不含私钥的 base_pub.json 拷贝至 GPU 机器搜索
+# 命中结果自动经 CPU 独立复核，并以公开 JSONL 格式记录地址与偏移量
 ./build/TronAddressGen --pub-file base_pub.json --suffix 888888 --quit-count 1 --output hits.jsonl
 
-# 多规则 / 前后缀组合示例
-./build/TronAddressGen --pub-file base_pub.json --rule TA8:888888 --rule TM9:999999 --quit-count 3 --output hits.jsonl
-
-# 阶段 3：将 hits.jsonl 拷回可信离线机器，还原最终私钥并独立复核地址一致性
+# 【阶段 3】将 hits.jsonl 拷回可信离线机器，还原最终私钥并双路径验证一致性
+# 仅在地址完全一致时才允许通过 --export-key 独占导出私钥文件（0600 权限）
 ./build/TronAddressGen --recover --key-file base_key.json --results-file hits.jsonl --export-key final_keys.json
 ```
 
-> 也可通过 `--key-stdin` 从标准输入传入基础私钥，避免密钥出现在命令行历史或进程列表中：
-> `cat base_key.hex | ./build/TronAddressGen --recover --key-stdin --offset <OFFSET> --expected-address <TRON_ADDR> --export-key final.json`
+> 也支持通过标准输入管道传入基础私钥，避免密钥留存在命令历史或进程参数中：
+> ```bash
+> cat base_key.hex | ./build/TronAddressGen --recover --key-stdin --offset <64位偏移HEX> --expected-address <TRON地址> --export-key final.json
+> ```
 
-### 3. 硬件检测、自动调优与性能基准测试
+### 第三步：丰富匹配模式与规则文件示例
 
 ```bash
-# 列出检测到的 OpenCL 设备与 CPU 核心信息
-./build/TronAddressGen --list-devices
+# 1) 单纯前缀 / 单纯后缀 / 前后缀组合（AND）
+./build/TronAddressGen --pub-file base_pub.json --prefix TAAA --suffix 8888 --quit-count 1
 
-# 自动实测不同工作组与批次参数并选择最优配置
-./build/TronAddressGen --pub-file base_pub.json --suffix 888888 --auto-tune --quit-count 1
+# 2) 多条自定义组合规则并发搜索（单规则内 AND，多规则间 OR，最多 256 条）
+./build/TronAddressGen --pub-file base_pub.json --rule TA8:888888 --rule TM9:999999 --rule :666666 --quit-count 3 --output hits.jsonl
 
-# 独立性能基准测试与多参数扫描
-./build/TronAddressGen --benchmark --duration 5
-./build/TronAddressGen --benchmark --bench-sweep --duration 5
+# 3) 使用规则文件（支持 34 位地址/模板、PREFIX:SUFFIX、空行、# 和 // 注释、CRLF/LF、自动去重）
+./build/TronAddressGen --pub-file base_pub.json --matching rules.txt --prefix-count 2 --suffix-count 6 --quit-count 5
+
+# 4) 严格校验 34 位目标地址的 Base58Check 校验和 / 不区分字母大小写
+./build/TronAddressGen --pub-file base_pub.json --matching TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D --suffix-count 6 --strict-address --case-insensitive --quit-count 1
 ```
 
-### 4. 旧版单阶段直接搜索兼容模式（仅限完全可信的离线本机）
+规则文件 `rules.txt` 示例：
 
-为防止误用旧版流程，直接省略 `--public-key` / `--pub-file` 会被拦截并提示三阶段流程。若确认处于离线可信环境且需要旧版单步体验，必须显式传入 `--unsafe-direct-key`：
+```text
+# 注释与空行会被自动忽略，支持 CRLF/LF 与 UTF-8 BOM
+TA8:888888
+:MrMiHa
+TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D
+```
+
+### 第四步：多卡调度、自动调优、基准测试与纯 CPU 模式
+
+```bash
+# 跳过第 0 号显卡（多卡主机可重复传入 -s）
+./build/TronAddressGen --pub-file base_pub.json --suffix 888888 -s 0 --quit-count 1
+
+# 启动前对每张卡实测不同 work / inverse-size / inverse-multiple 组合并自动选优
+./build/TronAddressGen --pub-file base_pub.json --suffix 888888 --auto-tune --output hits.jsonl --quit-count 1
+
+# 独立性能基准测试（含初始化耗时与 OpenCL 事件级核函数耗时）及多参数对比扫描
+./build/TronAddressGen --benchmark --suffix 888888 --duration 10
+./build/TronAddressGen --benchmark --bench-sweep --suffix 888888 --duration 5
+
+# 显式使用多线程原生 CPU 后端（无 GPU 时 --backend auto 也会自动回退至此后端）
+./build/TronAddressGen --backend cpu --threads 4 --pub-file base_pub.json --suffix 8888 --quit-count 1 --output cpu_hits.jsonl
+```
+
+### 第五步：旧版单阶段直接搜索兼容模式（仅限完全可信的离线本机）
+
+为防止误沿用旧版直接把私钥送入 GPU 的高风险流程，未提供 `--public-key` / `--pub-file` 时程序会默认拦截并提示三阶段流程。若确认在完全隔离的可信本地运行，需显式声明 `--unsafe-direct-key`（仍强制使用 OS CSPRNG、CPU 复核与默认脱敏）：
 
 ```bash
 ./build/TronAddressGen --unsafe-direct-key --matching TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D --suffix-count 6 --quit-count 1 --export-key direct_keys.json
 ```
 
-## 自动化测试与安全审计
+---
+
+## 完整命令行参数速查
+
+### 三阶段密钥与安全流程
+
+| 参数 | 说明 |
+| --- | --- |
+| `--keygen` | 使用操作系统 CSPRNG 生成基础密钥对 `(k0, P0)` |
+| `--key-out <file>` | 保存基础私钥文件（`0600` 权限，禁止覆盖已有文件） |
+| `--pub-out <file>` | 保存基础公钥文件（无私钥，可安全分发至 GPU 机器） |
+| `-z, --public-key <hex>` | 直接指定基础公钥 `P0`（支持 128 位未压缩 / 130 位 `04` 前缀 / 66 位压缩公钥） |
+| `--pub-file <file>` | 从 `--pub-out` 生成的公钥文件加载 `P0`（自动拦截私钥文件） |
+| `-o, --output <file>` | 将阶段 2 命中记录（仅公开地址、偏移量、规则与复核状态）追加写入 JSONL |
+| `--recover` | 离线还原最终私钥 `k = (k0 + s) mod n` 并执行双路径地址一致性复核 |
+| `--key-file <file>` | 离线还原时指定基础私钥文件 |
+| `--key-stdin` | 从标准输入读取基础私钥（避免出现在命令历史和进程列表） |
+| `--offset <hex>` | 离线还原单条命中的 64 位十六进制偏移量 |
+| `--expected-address <T...>` | 离线还原单条命中时的预期 TRON 地址（不一致立即拒绝导出） |
+| `--results-file <file>` | 离线批量还原阶段 2 输出的 JSONL 文件 |
+| `--export-key <file>` | 显式导出复核通过的最终私钥文件（`0600` 权限，禁止覆盖已有文件） |
+| `--show-private-key` | 显式在终端显示明文私钥（默认隐藏脱敏，请谨慎使用） |
+| `--unsafe-direct-key` | 显式启用旧版单阶段直接私钥搜索兼容模式（仅限完全可信离线环境） |
+
+### 匹配规则配置
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-m, --matching <arg>` | — | 匹配 34 位 TRON 地址、模板、`PREFIX:SUFFIX` 或规则文件路径 |
+| `--prefix <Base58>` | — | 指定地址前缀（须以 `T` 开头，1–10 位，校验主网可达性） |
+| `--suffix <Base58>` | — | 指定地址后缀（合法 Base58 字符，1–10 位） |
+| `-r, --rule <PREFIX:SUFFIX>` | — | 可重复指定多条规则（单规则内 AND，多规则间 OR，上限 256 条） |
+| `-b, --prefix-count <0..10>` | `0` | 对 `--matching` 生效的最小前缀匹配长度 |
+| `-e, --suffix-count <0..10>` | `6` | 对 `--matching` 生效的最小后缀匹配长度 |
+| `--case-insensitive` | 关闭 | 启用字母不区分大小写匹配（默认严格区分大小写） |
+| `--strict-address` | 关闭 | 对 `--matching` 中的 34 位地址强制要求 Base58Check 校验和合法 |
+| `-q, --quit-count <N>` | `0` | 命中并复核通过 `N` 条后自动停止（`0` 表示持续运行） |
+
+### 计算后端、设备调度与性能调优
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--backend <auto\|opencl\|cpu>` | `auto` | 计算后端选择（`auto` 优先 OpenCL GPU，无 GPU 自动回退多线程 CPU） |
+| `--device-type <gpu\|cpu\|all>` | `gpu` | OpenCL 枚举设备类型 |
+| `--list-devices` | — | 列出所有检测到的 OpenCL 计算设备、CPU 核心数与系统 CSPRNG |
+| `-s, --skip <index>` | — | 跳过指定索引的 OpenCL 设备（可重复传入） |
+| `-t, --threads <N>` | 自动核心数 | 原生 CPU 后端工作线程数 |
+| `-w, --work <size>` | `64` | OpenCL 本地工作组大小（`0` 由驱动自动决定） |
+| `-W, --work-max <size>` | `0` | 单次内核分派最大工作项数（`0` 为自动） |
+| `-i, --inverse-size <1..1024>` | `255` | 批量模逆宽度 |
+| `-I, --inverse-multiple <N>` | `16384` | 批量模逆并发组数（单轮批次 = `i × I`） |
+| `-n, --no-cache` | 关闭 | 禁用 OpenCL 二进制内核缓存 |
+| `--cache-dir <dir>` | `.tronaddressgen_cache` | OpenCL 内容寻址二进制缓存目录 |
+| `--auto-tune` | 关闭 | 启动前实测候选参数组合，为每张设备自动选择最高吞吐配置 |
+| `--benchmark` | 关闭 | 独立性能基准测试模式（输出初始化耗时、核函数耗时与吞吐量） |
+| `--bench-sweep` | 关闭 | 与 `--benchmark` 配合，对比多组工作组与批次参数性能 |
+| `--profile` | 关闭 | 在常规运行中启用 OpenCL 事件级核函数耗时统计 |
+| `-d, --duration <seconds>` | `0`（不限） | 限制运行或基准测试持续时长（秒） |
+| `--quiet` | 关闭 | 精简终端进度输出 |
+| `--self-test` | — | 运行内置密码学、规则边界与 GPU/CPU 交叉验证自检 |
+| `-h, --help` | — | 显示完整中文帮助信息 |
+
+---
+
+## 实测性能与验证状态
+
+### 1. 同口径性能实测摘要
+
+测试环境：Linux x86_64（4 核 Intel Xeon @ 2.30GHz，15 GiB RAM，PoCL 5.0 OpenCL 3.0，GCC 13.3.0 `-O3`；云端验证容器无物理离散 GPU，物理 NVIDIA/AMD GPU 可使用 `--benchmark --bench-sweep` 直接实测）。详细对比见 [性能基准报告](docs/optimization/benchmark_report.md)。
+
+| 对比项目 | 原始基线（3 内核） | 改版优化后（2 融合内核） | 实际变化 |
+| --- | ---: | ---: | ---: |
+| 单 OpenCL 设备 · 6 位后缀 (`i=255, I=64`) | `257.288 KH/s` | **`519.338 KH/s`** | **`+101.85%` (`2.02x`)** |
+| 单 OpenCL 设备 · 4 位前缀 (`i=255, I=64`) | `283.988 KH/s` | **`565.568 KH/s`** | **`+99.15%` (`1.99x`)** |
+| 单 OpenCL 设备 · 2 前缀 + 6 后缀 (`i=255, I=64`) | `251.065 KH/s` | **`565.371 KH/s`** | **`+125.19%` (`2.25x`)** |
+| 单 OpenCL 设备 · 参数寻优 (`work=64, i=255, I=128`) | `257.288 KH/s` | **`749.301 KH/s`** | **`+191.23%` (`2.91x`)** |
+| 双 OpenCL 设备并发 (`POCL_DEVICES="cpu cpu"`) | `426.171 KH/s` | **`794.207 KH/s`**（偏差 `0.57%`） | **`+86.36%` (`1.86x`)** |
+| 二进制缓存热启动 vs 冷启动初始化耗时 | `5.160 s`（冷编译） | **`2.722 s`**（命中缓存） | **`-47.25%`** |
+| 原生 C++ 4 核 CPU 后端（新增能力） | 不支持 | **`1.313 MH/s`**（后缀）/ **`1.927 MH/s`**（前缀） | 4 核并行效率 `99.5%` |
+
+### 2. 自动化测试与安全审计
 
 ```bash
-# C++ 单元测试 + 第三方 libsecp256k1 / OpenSSL 3 独立交叉验证 + OpenCL 植入测试
+# 1) 内置密码学与 GPU/CPU 交叉自检（29/29 通过）
+./build/TronAddressGen --self-test --device-type all
+
+# 2) C++ 单元测试 + Bitcoin Core libsecp256k1 / OpenSSL 3 独立交叉验证 + 双设备 OpenCL（43/43 通过）
 ./build/tron_tests
 
-# 源码与二进制无联网、无弱随机数审计
+# 3) 源码与二进制零联网、零弱随机数、全平台 CSPRNG 安全审计（PASS）
 python3 tests/audit_no_network.py --binary build/TronAddressGen
 
-# 端到端 CLI 工作流与安全边界测试
+# 4) 端到端 CLI 工作流、文件权限、拒绝覆盖、SIGINT 与异常参数测试（31/31 通过）
 python3 tests/test_cli_e2e.py --binary build/TronAddressGen
 ```
 
+完整测试矩阵（含 GCC 13、Clang 18 与纯 CPU `-DTRON_ENABLE_OPENCL=OFF` 零警告构建结果）见 [测试报告](docs/optimization/test_report.md)。
+
+---
+
 ## 工程验收文档
 
-完整优化记录、安全审计、测试报告、性能基准对比与迁移指南位于 `docs/optimization/`：
+本次工程重构与安全加固的全部过程、审计结论与迁移说明均已归档至 `docs/optimization/`：
 
-- [优化总结](docs/optimization/optimization_summary.md)
-- [安全审计报告](docs/optimization/security_audit.md)
-- [测试报告](docs/optimization/test_report.md)
-- [性能基准报告](docs/optimization/benchmark_report.md)
-- [迁移与使用指南](docs/optimization/migration_and_usage.md)
+- [优化总结 (`optimization_summary.md`)](docs/optimization/optimization_summary.md) — 架构演进对比、全部修改/新增文件说明与参考项目源码级甄别
+- [安全审计报告 (`security_audit.md`)](docs/optimization/security_audit.md) — 原有安全漏洞清单、CSPRNG 与公私钥分离设计、零联网验证与残余风险说明
+- [测试报告 (`test_report.md`)](docs/optimization/test_report.md) — 全量 104 项自动化测试清单、多编译器验证结果与测试环境限制说明
+- [性能基准报告 (`benchmark_report.md`)](docs/optimization/benchmark_report.md) — 原始基线 vs 优化版实测数据、参数扫描、多设备负载均衡与物理 GPU 复现命令
+- [迁移与使用指南 (`migration_and_usage.md`)](docs/optimization/migration_and_usage.md) — 三阶段密钥完整操作手册、新旧参数兼容对照与多平台编译部署说明
 
-## 安全提示
+---
 
-1. 使用任何生成的靓号地址接收大额资产前，请务必离线验证私钥可正确派生出目标 TRON 地址。
-2. 建议为高价值 TRON 账户配置多重签名（Multi-Sig）权限。
-3. 妥善离线保管 `base_key.json` 与 `final_keys.json`，切勿上传、截图或提交至代码仓库。
+## 安全使用须知与致谢
+
+### 安全须知
+1. **转入资产前务必二次离线校验**：使用任何生成的靓号地址接收资产前，请务必在可信离线环境或独立波场钱包中确认私钥能精确派生出对应 TRON 地址，并先用极小额资产测试收发。
+2. **启用 TRON 多签（Multi-Sig）**：高价值或长期使用的靓号账户建议在链上配置多重签名权限，降低单点私钥泄露风险。
+3. **离线妥善保管密钥文件**：切勿将 `base_key.json`、`final_keys.json` 上传至云盘、聊天工具或提交至 Git 仓库（`.gitignore` 已默认屏蔽常见密钥文件与构建产物）。
+4. **公用/租用算力务必使用三阶段分离模式**：在云 GPU 或他人算力设备上只拷贝 `base_pub.json`，严禁在不可信主机运行 `--keygen`、`--recover` 或 `--unsafe-direct-key`。
+
+### 参考与致谢
+- 原始项目演进自 `profanity` 与 `TronAddressGen`；
+- 架构与安全工程设计参考了 [`1inch/1miner`](https://github.com/1inch/1miner)（公私钥分离 profanity 模式、secp256k1 快速模归约、主机 CPU 独立复核与自检思路）与 [`wanminguo/vanity-generator`](https://github.com/wanminguo/vanity-generator)（CPU/GPU 双引擎、32 位 limb Base58 与零联网审计思路）。本项目所有密码学与内核实现均已独立审查并通过第三方标准库（Bitcoin Core `libsecp256k1`、OpenSSL 3）交叉验证。
