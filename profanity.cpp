@@ -1,376 +1,605 @@
-#include <algorithm>
-#include <stdexcept>
-#include <iostream>
-#include <fstream>
-#include <sstream>
-#include <cstdlib>
-#include <cstdio>
-#include <vector>
-#include <map>
-#include <set>
+#include "ArgParser.hpp"
+#include "CpuSearcher.hpp"
+#include "CryptoSecure.hpp"
+#include "KeyWorkflow.hpp"
+#include "Mode.hpp"
+#include "Secp256k1.hpp"
+#include "SelfTest.hpp"
+#include "TronAddress.hpp"
+#include "help.hpp"
 
-#if defined(__APPLE__) || defined(__MACOSX)
-#include <OpenCL/cl.h>
-#include <OpenCL/cl_ext.h> // Included to get topology to get an actual unique identifier per device
-#else
-#include <CL/cl.h>
-#include <CL/cl_ext.h> // Included to get topology to get an actual unique identifier per device
+#ifndef TRON_NO_OPENCL
+#include "Dispatcher.hpp"
+#include "OpenCLUtils.hpp"
 #endif
 
-#define CL_DEVICE_PCI_BUS_ID_NV 0x4008
-#define CL_DEVICE_PCI_SLOT_ID_NV 0x4009
+#include <algorithm>
+#include <atomic>
+#include <csignal>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
 
-#include "Dispatcher.hpp"
-#include "ArgParser.hpp"
-#include "Mode.hpp"
-#include "help.hpp"
-#include "kernel_profanity.hpp"
-#include "kernel_sha256.hpp"
-#include "kernel_keccak.hpp"
+namespace {
 
-std::string readFile(const char *const szFilename)
-{
-	std::ifstream in(szFilename, std::ios::in | std::ios::binary);
-	std::ostringstream contents;
-	contents << in.rdbuf();
-	return contents.str();
+std::atomic<bool> g_signalStop{false};
+
+void handleSignal(int) {
+	g_signalStop.store(true, std::memory_order_relaxed);
 }
 
-std::vector<cl_device_id> getAllDevices(cl_device_type deviceType = CL_DEVICE_TYPE_GPU)
-{
-	std::vector<cl_device_id> vDevices;
+#ifndef TRON_NO_OPENCL
+cl_device_type parseDeviceTypeFilter(const std::string &s) {
+	if (s == "gpu" || s == "GPU") return CL_DEVICE_TYPE_GPU;
+	if (s == "cpu" || s == "CPU") return CL_DEVICE_TYPE_CPU;
+	if (s == "all" || s == "ALL") return CL_DEVICE_TYPE_ALL;
+	throw std::invalid_argument("Invalid --device-type '" + s + "' (expected gpu, cpu, or all)");
+}
 
-	cl_uint platformIdCount = 0;
-	clGetPlatformIDs(0, NULL, &platformIdCount);
-
-	std::vector<cl_platform_id> platformIds(platformIdCount);
-	clGetPlatformIDs(platformIdCount, platformIds.data(), NULL);
-
-	for (auto it = platformIds.cbegin(); it != platformIds.cend(); ++it)
-	{
-		cl_uint countDevice;
-		clGetDeviceIDs(*it, deviceType, 0, NULL, &countDevice);
-
-		std::vector<cl_device_id> deviceIds(countDevice);
-		clGetDeviceIDs(*it, deviceType, countDevice, deviceIds.data(), &countDevice);
-
-		std::copy(deviceIds.begin(), deviceIds.end(), std::back_inserter(vDevices));
+void printOpenCLDeviceList(const std::vector<ocl::DeviceInfo> &devices) {
+	std::cout << "检测到的 OpenCL 计算设备 (" << devices.size() << "):\n";
+	if (devices.empty()) {
+		std::cout << "  (未发现匹配的 OpenCL 设备)\n";
+		return;
 	}
-
-	return vDevices;
-}
-
-template <typename T, typename U, typename V, typename W>
-T clGetWrapper(U function, V param, W param2)
-{
-	T t;
-	function(param, param2, sizeof(t), &t, NULL);
-	return t;
-}
-
-template <typename U, typename V, typename W>
-std::string clGetWrapperString(U function, V param, W param2)
-{
-	size_t len;
-	function(param, param2, 0, NULL, &len);
-	char *const szString = new char[len];
-	function(param, param2, len, szString, NULL);
-	std::string r(szString);
-	delete[] szString;
-	return r;
-}
-
-template <typename T, typename U, typename V, typename W>
-std::vector<T> clGetWrapperVector(U function, V param, W param2)
-{
-	size_t len;
-	function(param, param2, 0, NULL, &len);
-	len /= sizeof(T);
-	std::vector<T> v;
-	if (len > 0)
-	{
-		T *pArray = new T[len];
-		function(param, param2, len * sizeof(T), pArray, NULL);
-		for (size_t i = 0; i < len; ++i)
-		{
-			v.push_back(pArray[i]);
+	for (const auto &d : devices) {
+		std::cout << "  [" << d.index << "] " << ocl::deviceTypeToString(d.deviceType) << ": " << d.deviceName
+		          << "\n      厂商=" << d.deviceVendor
+		          << " | 平台=" << d.platformName
+		          << "\n      驱动=" << d.driverVersion
+		          << " | OpenCL=" << d.deviceVersion
+		          << "\n      计算单元=" << d.computeUnits
+		          << " | 显存/内存=" << (d.globalMemBytes / (1024ULL * 1024ULL)) << " MiB"
+		          << " (单块上限=" << (d.maxMemAllocBytes / (1024ULL * 1024ULL)) << " MiB)"
+		          << " | 最大工作组=" << d.maxWorkGroupSize;
+		if (d.maxClockFreqMHz > 0) {
+			std::cout << " | 频率=" << d.maxClockFreqMHz << " MHz";
 		}
-		delete[] pArray;
+		if (d.hasPciTopology) {
+			std::cout << " | PCI=" << d.pciBusId << ":" << d.pciSlotId;
+		}
+		std::cout << "\n";
 	}
-	return v;
 }
 
-std::vector<std::string> getBinaries(cl_program &clProgram)
-{
-	std::vector<std::string> vReturn;
-	auto vSizes = clGetWrapperVector<size_t>(clGetProgramInfo, clProgram, CL_PROGRAM_BINARY_SIZES);
-	if (!vSizes.empty())
-	{
-		unsigned char **pBuffers = new unsigned char *[vSizes.size()];
-		for (size_t i = 0; i < vSizes.size(); ++i)
-		{
-			pBuffers[i] = new unsigned char[vSizes[i]];
+void printBenchmarkReport(const DispatchRunSummary &summary, const std::string &label) {
+	std::cout << "\n=== OpenCL 基准测试结果" << (label.empty() ? "" : " (" + label + ")") << " ===\n";
+	for (const auto &m : summary.perDevice) {
+		std::cout << "  " << m.deviceType << "-" << m.deviceIndex << " (" << m.deviceName << "):\n"
+		          << "    参数: work=" << m.tuning.worksizeLocal
+		          << ", inverse-size=" << m.tuning.inverseSize
+		          << ", inverse-multiple=" << m.tuning.inverseMultiple
+		          << " (单轮批次=" << m.tuning.roundSize() << ", 缓存=" << (m.usedCache ? "命中" : "源码编译") << ")\n"
+		          << "    初始化耗时 : " << std::fixed << std::setprecision(3) << m.initSeconds << " s\n"
+		          << "    运行耗时   : " << m.elapsedSeconds << " s (完成 " << m.roundsCompleted << " 轮, 总计 " << m.totalHashes << " 次)\n"
+		          << "    搜索速度   : " << Dispatcher::formatSpeed(m.hashesPerSecond) << "\n";
+		if (m.avgInverseKernelMs > 0.0 || m.avgIterateKernelMs > 0.0) {
+			std::cout << "    内核平均耗时: profanity_inverse=" << std::setprecision(3) << m.avgInverseKernelMs
+			          << " ms, profanity_iterate_tron=" << m.avgIterateKernelMs << " ms\n";
 		}
-
-		clGetProgramInfo(clProgram, CL_PROGRAM_BINARIES, vSizes.size() * sizeof(unsigned char *), pBuffers, NULL);
-		for (size_t i = 0; i < vSizes.size(); ++i)
-		{
-			std::string strData(reinterpret_cast<char *>(pBuffers[i]), vSizes[i]);
-			vReturn.push_back(strData);
-			delete[] pBuffers[i];
-		}
-
-		delete[] pBuffers;
 	}
-
-	return vReturn;
+	std::cout << "  总计吞吐量 : " << Dispatcher::formatSpeed(summary.totalHashesPerSecond)
+	          << " (总计算量 " << summary.totalHashes << " 次, 总墙钟 " << std::fixed << std::setprecision(2)
+	          << summary.elapsedSeconds << " s)\n";
 }
+#endif
 
-unsigned int getUniqueDeviceIdentifier(const cl_device_id &deviceId)
-{
-	cl_int bus_id = clGetWrapper<cl_int>(clGetDeviceInfo, deviceId, CL_DEVICE_PCI_BUS_ID_NV);
-	cl_int slot_id = clGetWrapper<cl_int>(clGetDeviceInfo, deviceId, CL_DEVICE_PCI_SLOT_ID_NV);
-	return (bus_id << 16) + slot_id;
-}
+} // namespace
 
-template <typename T>
-bool printResult(const T &t, const cl_int &err)
-{
-	std::cout << ((t == NULL) ? toString(err) : "Done") << std::endl;
-	return t == NULL;
-}
+int main(int argc, char **argv) {
+	std::signal(SIGINT, handleSignal);
+	std::signal(SIGTERM, handleSignal);
 
-bool printResult(const cl_int err)
-{
-	std::cout << ((err != CL_SUCCESS) ? toString(err) : "Done") << std::endl;
-	return err != CL_SUCCESS;
-}
-
-std::string getDeviceCacheFilename(cl_device_id &d, const size_t &inverseSize)
-{
-	const auto uniqueId = getUniqueDeviceIdentifier(d);
-	return "cache-opencl." + toString(inverseSize) + "." + toString(uniqueId);
-}
-
-int main(int argc, char **argv)
-{
-	try
-	{
+	try {
 		ArgParser argp(argc, argv);
-		bool bHelp = false;
 
+		// General / help / info / test
+		bool bHelp = false;
+		bool bSelfTest = false;
+		bool bListDevices = false;
+
+		// Stage 1: --keygen
+		bool bKeygen = false;
+		std::string keyOutPath;
+		std::string pubOutPath;
+
+		// Stage 2: public-key separated search (default) or explicit --unsafe-direct-key
+		std::string publicKeyHex;
+		std::string pubFilePath;
+		bool bUnsafeDirectKey = false;
+
+		// Stage 3: --recover
+		bool bRecover = false;
+		std::string keyFilePath;
+		bool bKeyStdin = false;
+		std::string recoverOffsetHex;
+		std::string expectedAddress;
+		std::string resultsFilePath;
+		std::string exportKeyPath;
+		bool bShowPrivateKey = false;
+
+		// Matching options (preserving original flags!)
 		std::string matchingInput;
+		std::string directPrefix;
+		std::string directSuffix;
+		std::vector<std::string> directRules;
+		uint32_t prefixCount = 0;
+		uint32_t suffixCount = 6;
+		bool bCaseInsensitive = false;
+		bool bStrictAddress = false;
+		uint64_t quitCount = 0;
+
+		// Output & deprecated --post
 		std::string outputFile;
-		// localhost test post url
-		std::string postUrl = "http://127.0.0.1:7002/api/address";
+		std::string deprecatedPostUrl;
+
+		// Backend & device tuning options
+		std::string backend = "auto";
+		std::string deviceTypeStr = "gpu";
 		std::vector<size_t> vDeviceSkipIndex;
+		unsigned int cpuThreads = 0;
 		size_t worksizeLocal = 64;
 		size_t worksizeMax = 0;
 		bool bNoCache = false;
+		std::string cacheDir;
 		size_t inverseSize = 255;
 		size_t inverseMultiple = 16384;
-		size_t prefixCount = 0;
-		size_t suffixCount = 6;
-		size_t quitCount = 0;
+		bool bAutoTune = false;
+		bool bBenchmark = false;
+		bool bBenchSweep = false;
+		bool bProfile = false;
+		double durationSeconds = 0.0;
+		bool bQuiet = false;
 
+		// Register switches (keeping exact short/long compatibility with original TronAddressGen)
 		argp.addSwitch('h', "help", bHelp);
+		argp.addSwitch('\0', "self-test", bSelfTest);
+		argp.addSwitch('\0', "list-devices", bListDevices);
+
+		argp.addSwitch('\0', "keygen", bKeygen);
+		argp.addSwitch('\0', "key-out", keyOutPath);
+		argp.addSwitch('\0', "pub-out", pubOutPath);
+
+		argp.addSwitch('z', "public-key", publicKeyHex);
+		argp.addSwitch('\0', "pub-file", pubFilePath);
+		argp.addSwitch('\0', "unsafe-direct-key", bUnsafeDirectKey);
+
+		argp.addSwitch('\0', "recover", bRecover);
+		argp.addSwitch('\0', "key-file", keyFilePath);
+		argp.addSwitch('\0', "key-stdin", bKeyStdin);
+		argp.addSwitch('\0', "offset", recoverOffsetHex);
+		argp.addSwitch('\0', "expected-address", expectedAddress);
+		argp.addSwitch('\0', "results-file", resultsFilePath);
+		argp.addSwitch('\0', "export-key", exportKeyPath);
+		argp.addSwitch('\0', "show-private-key", bShowPrivateKey);
+
 		argp.addSwitch('m', "matching", matchingInput);
+		argp.addSwitch('\0', "prefix", directPrefix);
+		argp.addSwitch('\0', "suffix", directSuffix);
+		argp.addMultiSwitch('r', "rule", directRules);
+		argp.addSwitch('b', "prefix-count", prefixCount);
+		argp.addSwitch('e', "suffix-count", suffixCount);
+		argp.addSwitch('\0', "case-insensitive", bCaseInsensitive);
+		argp.addSwitch('\0', "strict-address", bStrictAddress);
+		argp.addSwitch('q', "quit-count", quitCount);
+
+		argp.addSwitch('o', "output", outputFile);
+		argp.addSwitch('p', "post", deprecatedPostUrl);
+
+		argp.addSwitch('\0', "backend", backend);
+		argp.addSwitch('\0', "device-type", deviceTypeStr);
+		argp.addMultiSwitch('s', "skip", vDeviceSkipIndex);
+		argp.addSwitch('t', "threads", cpuThreads);
 		argp.addSwitch('w', "work", worksizeLocal);
 		argp.addSwitch('W', "work-max", worksizeMax);
 		argp.addSwitch('n', "no-cache", bNoCache);
-		argp.addSwitch('o', "output", outputFile);
-		argp.addSwitch('p', "post", postUrl);
+		argp.addSwitch('\0', "cache-dir", cacheDir);
 		argp.addSwitch('i', "inverse-size", inverseSize);
 		argp.addSwitch('I', "inverse-multiple", inverseMultiple);
-		argp.addSwitch('b', "prefix-count", prefixCount);
-		argp.addSwitch('e', "suffix-count", suffixCount);
-		argp.addSwitch('q', "quit-count", quitCount);
-		argp.addMultiSwitch('s', "skip", vDeviceSkipIndex);
+		argp.addSwitch('\0', "auto-tune", bAutoTune);
+		argp.addSwitch('\0', "benchmark", bBenchmark);
+		argp.addSwitch('\0', "bench-sweep", bBenchSweep);
+		argp.addSwitch('\0', "profile", bProfile);
+		argp.addSwitch('d', "duration", durationSeconds);
+		argp.addSwitch('\0', "quiet", bQuiet);
 
-		if (!argp.parse())
-		{
-			std::cout << "error: bad arguments, try again :<" << std::endl;
+		if (!argp.parse()) {
+			std::cerr << "Error: " << argp.lastError() << "\n"
+			          << "Run with --help to view valid usage.\n";
 			return 1;
 		}
 
-		if (bHelp)
-		{
-			std::cout << g_strHelp << std::endl;
+		if (argc <= 1 || bHelp) {
+			std::cout << g_strHelp << "\n";
 			return 0;
 		}
 
-		if (matchingInput.empty())
-		{
-			std::cout << "error: matching file must be specified :<" << std::endl;
+		// Explicitly block legacy --post network exfiltration surface
+		if (argp.wasProvided("post")) {
+			std::cerr << "Security Error: --post 网络上报功能已被永久禁用！\n"
+			          << "TronAddressGen 强制离线本地运行，禁止任何网络传输私钥或搜索结果。\n";
 			return 1;
 		}
 
-		if (prefixCount < 0)
-		{
-			prefixCount = 0;
-		}
-
-		if (prefixCount > 10)
-		{
-			std::cout << "error: the number of prefix matches cannot be greater than 10 :<" << std::endl;
+		// Validate backend value
+		if (backend != "auto" && backend != "opencl" && backend != "cpu") {
+			std::cerr << "Error: invalid --backend '" << backend << "' (expected auto, opencl, or cpu).\n";
 			return 1;
 		}
 
-		if (suffixCount < 0)
-		{
-			suffixCount = 6;
-		}
-
-		if (suffixCount > 10)
-		{
-			std::cout << "error: the number of suffix matches cannot be greater than 10 :<" << std::endl;
+		// Check mutually exclusive primary commands
+		const int primaryCommands = (bKeygen ? 1 : 0) + (bRecover ? 1 : 0) + (bSelfTest ? 1 : 0) + (bListDevices ? 1 : 0);
+		if (primaryCommands > 1) {
+			std::cerr << "Error: --keygen, --recover, --self-test, and --list-devices are mutually exclusive.\n";
 			return 1;
 		}
 
-		Mode mode = Mode::matching(matchingInput);
+		// Command: --list-devices
+		if (bListDevices) {
+			std::cout << "主机 CPU 逻辑核心数: " << std::max(1U, std::thread::hardware_concurrency()) << "\n";
+			std::cout << "操作系统 CSPRNG    : " << tron::csprngBackendName() << "\n\n";
+#ifndef TRON_NO_OPENCL
+			const cl_device_type filter = argp.wasProvided("device-type")
+				? parseDeviceTypeFilter(deviceTypeStr)
+				: CL_DEVICE_TYPE_ALL;
+			const auto devs = ocl::enumerateDevices(filter);
+			printOpenCLDeviceList(devs);
+#else
+			std::cout << "OpenCL 支持: 未编译 (TRON_NO_OPENCL CPU-only build)\n";
+#endif
+			return 0;
+		}
 
-		if (mode.matchingCount <= 0)
-		{
-			std::cout << "error: please check your matching file to make sure the path and format are correct :<" << std::endl;
+		// Command: --self-test
+		if (bSelfTest) {
+			tron::SelfTestOptions opts;
+			opts.runOpenCL = (backend != "cpu");
+			opts.allowCpuOpenCL = (deviceTypeStr == "all" || deviceTypeStr == "cpu");
+			opts.verbose = !bQuiet;
+			return tron::runSelfTest(opts);
+		}
+
+		// Command: --keygen (Stage 1)
+		if (bKeygen) {
+			return tron::runKeygenWorkflow(keyOutPath, pubOutPath, bShowPrivateKey);
+		}
+
+		// Command: --recover (Stage 3)
+		if (bRecover) {
+			return tron::runRecoverWorkflow(
+				keyFilePath, bKeyStdin, recoverOffsetHex, expectedAddress,
+				resultsFilePath, exportKeyPath, bShowPrivateKey);
+		}
+
+		// Validate numeric bounds for search / benchmark parameters
+		if (inverseSize == 0 || inverseSize > 1024) {
+			std::cerr << "Error: --inverse-size must be in [1, 1024].\n";
+			return 1;
+		}
+		if (inverseMultiple == 0) {
+			std::cerr << "Error: --inverse-multiple must be >= 1.\n";
+			return 1;
+		}
+		if (static_cast<uint64_t>(inverseSize) * static_cast<uint64_t>(inverseMultiple) > tron::OFFSET_MAX_ROUND_SIZE) {
+			std::cerr << "Error: --inverse-size * --inverse-multiple exceeds 2^32 addressing limit.\n";
+			return 1;
+		}
+		if (durationSeconds < 0.0) {
+			std::cerr << "Error: --duration cannot be negative.\n";
+			return 1;
+		}
+		if (prefixCount > Mode::MAX_PREFIX_LEN) {
+			std::cerr << "Error: --prefix-count cannot exceed " << Mode::MAX_PREFIX_LEN << ".\n";
+			return 1;
+		}
+		if (suffixCount > Mode::MAX_SUFFIX_LEN) {
+			std::cerr << "Error: --suffix-count cannot exceed " << Mode::MAX_SUFFIX_LEN << ".\n";
 			return 1;
 		}
 
-		mode.prefixCount = prefixCount;
-		mode.suffixCount = suffixCount;
+		// Validate conflicting key-mode flags
+		const bool hasPublicKeyArg = !publicKeyHex.empty() || !pubFilePath.empty();
+		if (!publicKeyHex.empty() && !pubFilePath.empty()) {
+			std::cerr << "Error: specify only one of --public-key or --pub-file.\n";
+			return 1;
+		}
+		if (bUnsafeDirectKey && hasPublicKeyArg) {
+			std::cerr << "Error: --unsafe-direct-key cannot be combined with --public-key / --pub-file.\n";
+			return 1;
+		}
+		if (!bUnsafeDirectKey && !exportKeyPath.empty()) {
+			std::cerr << "Error: --export-key is only for --recover or --unsafe-direct-key. "
+			          << "In public-key search mode, use --output <hits.jsonl> and recover keys offline with --recover.\n";
+			return 1;
+		}
 
-		std::vector<cl_device_id> vFoundDevices = getAllDevices();
-		std::vector<cl_device_id> vDevices;
-		std::map<cl_device_id, size_t> mDeviceIndex;
-
-		std::vector<std::string> vDeviceBinary;
-		std::vector<size_t> vDeviceBinarySize;
-		cl_int errorCode;
-		bool bUsedCache = false;
-
-		std::cout << "Devices:" << std::endl;
-		for (size_t i = 0; i < vFoundDevices.size(); ++i)
-		{
-			if (std::find(vDeviceSkipIndex.begin(), vDeviceSkipIndex.end(), i) != vDeviceSkipIndex.end())
-			{
-				continue;
+		// Build matching rules (benchmark mode defaults to a realistic 6-char suffix rule if none specified)
+		Mode mode;
+		std::vector<std::string> modeWarnings;
+		const bool hasAnyRule = !matchingInput.empty() || !directPrefix.empty() || !directSuffix.empty() || !directRules.empty();
+		if (!hasAnyRule) {
+			if (bBenchmark) {
+				ModeBuildOptions bo;
+				bo.directSuffix = "888888";
+				mode = Mode::build(bo);
+			} else {
+				std::cerr << "Error: no matching rules specified. Use --matching, --prefix, --suffix, or --rule.\n";
+				return 1;
 			}
-			cl_device_id &deviceId = vFoundDevices[i];
-			const auto strName = clGetWrapperString(clGetDeviceInfo, deviceId, CL_DEVICE_NAME);
-			const auto computeUnits = clGetWrapper<cl_uint>(clGetDeviceInfo, deviceId, CL_DEVICE_MAX_COMPUTE_UNITS);
-			const auto globalMemSize = clGetWrapper<cl_ulong>(clGetDeviceInfo, deviceId, CL_DEVICE_GLOBAL_MEM_SIZE);
-			bool precompiled = false;
+		} else {
+			ModeBuildOptions bo;
+			bo.matchingInput = matchingInput;
+			bo.directPrefix = directPrefix;
+			bo.directSuffix = directSuffix;
+			bo.directRules = directRules;
+			bo.prefixCount = prefixCount;
+			bo.suffixCount = suffixCount;
+			bo.prefixCountSpecified = argp.wasProvided("prefix-count");
+			bo.suffixCountSpecified = argp.wasProvided("suffix-count");
+			bo.caseInsensitive = bCaseInsensitive;
+			bo.strictAddressChecksum = bStrictAddress;
+			mode = Mode::build(bo, &modeWarnings);
+		}
 
-			if (!bNoCache)
-			{
-				std::ifstream fileIn(getDeviceCacheFilename(deviceId, inverseSize), std::ios::binary);
-				if (fileIn.is_open())
-				{
-					vDeviceBinary.push_back(std::string((std::istreambuf_iterator<char>(fileIn)), std::istreambuf_iterator<char>()));
-					vDeviceBinarySize.push_back(vDeviceBinary.back().size());
-					precompiled = true;
+		if (!bQuiet) {
+			for (const auto &w : modeWarnings) {
+				std::cerr << "[WARN] " << w << "\n";
+			}
+			if (mode.duplicatesRemoved > 0) {
+				std::cout << "[INFO] 已自动去重 " << mode.duplicatesRemoved << " 条重复匹配规则。\n";
+			}
+		}
+
+		// Resolve key separation mode (NON-BENCHMARK search requires explicit public-key OR explicit --unsafe-direct-key!)
+		tron::SecpPoint basePub = tron::SECP256K1_G;
+		std::string basePubHex = basePub.toHexUncompressed();
+		if (!bBenchmark) {
+			if (!bUnsafeDirectKey) {
+				if (!hasPublicKeyArg) {
+					std::cerr << "Security Notice: 默认已升级为【公钥搜索与私钥分离架构】，拒绝静默进入旧版直接私钥搜索流程！\n\n"
+					          << "推荐安全用法（3 步，基础私钥永不进入 GPU）：\n"
+					          << "  1. 离线生成基础密钥对：\n"
+					          << "     ./TronAddressGen --keygen --key-out base_key.json --pub-out base_pub.json\n"
+					          << "  2. 仅传公钥执行 GPU 搜索：\n"
+					          << "     ./TronAddressGen --pub-file base_pub.json --suffix 888888 --quit-count 1 --output hits.jsonl\n"
+					          << "  3. 本地离线还原并复核最终私钥：\n"
+					          << "     ./TronAddressGen --recover --key-file base_key.json --results-file hits.jsonl --export-key final_keys.json\n\n"
+					          << "若您确认处于完全可信的离线本机并希望使用旧版单阶段直接搜索兼容模式，请显式附加：\n"
+					          << "     --unsafe-direct-key\n";
+					return 2;
+				}
+				if (!pubFilePath.empty()) {
+					const auto data = tron::loadPublicKeyFile(pubFilePath);
+					basePub = data.publicKey;
+					basePubHex = data.publicKeyHex;
+				} else {
+					std::string err;
+					const auto pt = tron::parsePublicKeyHex(publicKeyHex, &err);
+					if (!pt) {
+						std::cerr << "Error: invalid --public-key: " << err << "\n";
+						return 1;
+					}
+					basePub = *pt;
+					basePubHex = pt->toHexUncompressed();
+				}
+			} else if (!bQuiet) {
+				std::cerr << "[安全警告] 正在以显式兼容模式 (--unsafe-direct-key) 运行。\n"
+				          << "           该模式虽已升级为 OS CSPRNG 且启用 CPU 独立复核，但仍建议生产大额资产使用 --keygen / --public-key / --recover 分离流程。\n";
+			}
+		}
+
+		// Select compute backend & enumerate OpenCL devices
+		bool useOpenCL = (backend == "opencl" || backend == "auto");
+#ifdef TRON_NO_OPENCL
+		if (backend == "opencl") {
+			std::cerr << "Error: this binary was compiled without OpenCL support (TRON_NO_OPENCL).\n";
+			return 1;
+		}
+		useOpenCL = false;
+#else
+		std::vector<ocl::DeviceInfo> activeDevices;
+		if (useOpenCL) {
+			const cl_device_type devFilter = parseDeviceTypeFilter(deviceTypeStr);
+			const auto foundDevices = ocl::enumerateDevices(devFilter);
+
+			for (size_t skipIdx : vDeviceSkipIndex) {
+				if (skipIdx >= foundDevices.size()) {
+					std::cerr << "Error: --skip " << skipIdx << " is out of range (found "
+					          << foundDevices.size() << " OpenCL device(s)).\n";
+					return 1;
 				}
 			}
 
-			std::cout << "  GPU-" << i << ": " << strName << ", �Դ�" << globalMemSize << " bytes available, " << computeUnits << "  ���㵥Ԫ  (��ǰ����ʹ��Ԥ�����kernel��" << (precompiled ? "yes" : "no") << ")" << std::endl;
-			vDevices.push_back(vFoundDevices[i]);
-			mDeviceIndex[vFoundDevices[i]] = i;
-		}
-
-		if (vDevices.empty())
-		{
-			return 1;
-		}
-
-		std::cout << std::endl;
-		std::cout << "OpenCL:" << std::endl;
-		std::cout << "  Context creating ..." << std::flush;
-		auto clContext = clCreateContext(NULL, vDevices.size(), vDevices.data(), NULL, NULL, &errorCode);
-		if (printResult(clContext, errorCode))
-		{
-			return 1;
-		}
-
-		cl_program clProgram;
-		if (vDeviceBinary.size() == vDevices.size())
-		{
-			// Create program from binaries
-			bUsedCache = true;
-
-			std::cout << "  ����Kernel ..." << std::flush;
-			const unsigned char **pKernels = new const unsigned char *[vDevices.size()];
-			for (size_t i = 0; i < vDeviceBinary.size(); ++i)
-			{
-				pKernels[i] = reinterpret_cast<const unsigned char *>(vDeviceBinary[i].data());
+			for (const auto &d : foundDevices) {
+				if (std::find(vDeviceSkipIndex.begin(), vDeviceSkipIndex.end(), d.index) == vDeviceSkipIndex.end()) {
+					activeDevices.push_back(d);
+				}
 			}
 
-			cl_int *pStatus = new cl_int[vDevices.size()];
+			if (activeDevices.empty()) {
+				if (backend == "opencl") {
+					std::cerr << "Error: no available OpenCL device found for --device-type " << deviceTypeStr
+					          << " (use --list-devices to inspect or --backend cpu to run on CPU).\n";
+					return 1;
+				}
+				if (!bQuiet) {
+					std::cout << "[INFO] 未检测到可用 OpenCL GPU，自动回退至多线程 CPU 后端。\n";
+				}
+				useOpenCL = false;
+			}
+		}
+#endif
 
-			clProgram = clCreateProgramWithBinary(clContext, vDevices.size(), vDevices.data(), vDeviceBinarySize.data(), pKernels, pStatus, &errorCode);
-			if (printResult(clProgram, errorCode))
-			{
+		// Default benchmark duration if not specified
+		if (bBenchmark && durationSeconds <= 0.0) {
+			durationSeconds = 5.0;
+		}
+
+		// Execute on CPU backend
+		if (!useOpenCL) {
+			CpuSearchConfig cpuCfg;
+			cpuCfg.mode = mode;
+			cpuCfg.unsafeDirectKeyMode = bUnsafeDirectKey;
+			cpuCfg.basePublicKey = basePub;
+			cpuCfg.basePublicKeyHex = basePubHex;
+			cpuCfg.threads = cpuThreads;
+			cpuCfg.quitCount = bBenchmark ? 0 : quitCount;
+			cpuCfg.durationSeconds = durationSeconds;
+			cpuCfg.benchmarkMode = bBenchmark;
+			cpuCfg.quiet = bQuiet;
+			cpuCfg.outputFile = outputFile;
+			cpuCfg.exportKeyFile = exportKeyPath;
+			cpuCfg.showPrivateKey = bShowPrivateKey;
+
+			CpuSearcher searcher(cpuCfg);
+			const auto res = searcher.run(&g_signalStop);
+			if (!res.errors.empty()) {
+				for (const auto &e : res.errors) std::cerr << "Error: " << e << "\n";
 				return 1;
 			}
+			if (bBenchmark || !bQuiet) {
+				std::cout << "\n=== CPU 运行摘要 ===\n"
+				          << "  线程数     : " << res.threadsUsed << "\n"
+				          << "  总计算量   : " << res.totalHashes << " 次\n"
+				          << "  运行耗时   : " << std::fixed << std::setprecision(2) << res.elapsedSeconds << " s\n"
+				          << "  平均吞吐量 : " << std::setprecision(3) << (res.hashesPerSecond / 1000.0) << " KH/s\n";
+				if (!bBenchmark) {
+					std::cout << "  复核命中数 : " << res.verifiedHits << "\n";
+				}
+			}
+			return 0;
 		}
-		else
-		{
-			// Create a program from the kernel source
-			std::cout << "  ����Kernel ..." << std::flush;
 
-			// const std::string strKeccak = readFile("keccak.cl");
-			// const std::string strSha256 = readFile("sha256.cl");
-			// const std::string strVanity = readFile("profanity.cl");
-			// const char *szKernels[] = {strKeccak.c_str(), strSha256.c_str(), strVanity.c_str()};
+#ifndef TRON_NO_OPENCL
+		if (!bQuiet) {
+			printOpenCLDeviceList(activeDevices);
+			std::cout << "\n";
+		}
 
-			const char *szKernels[] = {kernel_keccak.c_str(), kernel_sha256.c_str(), kernel_profanity.c_str()};
-			clProgram = clCreateProgramWithSource(clContext, sizeof(szKernels) / sizeof(char *), szKernels, NULL, &errorCode);
-			if (printResult(clProgram, errorCode))
-			{
-				return 1;
+		// Benchmark sweep mode: compare multiple batch/workgroup configurations on the same hardware
+		if (bBenchmark && bBenchSweep) {
+			const bool hasCpuDev = (activeDevices[0].deviceType & CL_DEVICE_TYPE_CPU) != 0;
+			std::vector<DeviceTuning> sweepConfigs;
+			if (hasCpuDev) {
+				sweepConfigs = {
+					{0, 0, 64, 64},
+					{0, 0, 128, 64},
+					{0, 0, 255, 64},
+					{64, 0, 255, 128},
+				};
+			} else {
+				sweepConfigs = {
+					{64, 0, 128, 4096},
+					{64, 0, 255, 8192},
+					{64, 0, 255, 16384},
+					{128, 0, 255, 16384},
+					{256, 0, 255, 16384},
+				};
+			}
+
+			for (const auto &t : sweepConfigs) {
+				std::vector<DeviceTuning> perDev(activeDevices.size(), t);
+				DispatchConfig cfg;
+				cfg.mode = mode;
+				cfg.unsafeDirectKeyMode = false;
+				cfg.basePublicKey = basePub;
+				cfg.basePublicKeyHex = basePubHex;
+				cfg.benchmarkMode = true;
+				cfg.enableProfiling = true;
+				cfg.durationSeconds = durationSeconds;
+				cfg.useCache = !bNoCache;
+				cfg.cacheDir = cacheDir;
+				cfg.quiet = bQuiet;
+
+				Dispatcher disp(activeDevices, perDev, cfg);
+				const auto sum = disp.run(&g_signalStop);
+				if (!sum.errors.empty()) {
+					for (const auto &e : sum.errors) std::cerr << "[WARN] " << e << "\n";
+					continue;
+				}
+				std::ostringstream lbl;
+				lbl << "work=" << t.worksizeLocal << ", i=" << t.inverseSize << ", I=" << t.inverseMultiple;
+				printBenchmarkReport(sum, lbl.str());
+				if (g_signalStop.load()) break;
+			}
+			return 0;
+		}
+
+		// Determine per-device tuning (auto-tune or CLI defaults)
+		std::vector<DeviceTuning> tunings;
+		if (bAutoTune) {
+			tunings = Dispatcher::autoTuneDevices(activeDevices, mode, !bNoCache, cacheDir, 1.5, bQuiet);
+		} else {
+			for (const auto &d : activeDevices) {
+				DeviceTuning t;
+				t.worksizeLocal = worksizeLocal;
+				t.worksizeMax = worksizeMax;
+				t.inverseSize = inverseSize;
+				// If user didn't explicitly pass -I and we're running on an OpenCL CPU device, pick a safe default batch
+				if (!argp.wasProvided("inverse-multiple") && (d.deviceType & CL_DEVICE_TYPE_CPU)) {
+					t.inverseMultiple = 64;
+					if (!argp.wasProvided("work")) t.worksizeLocal = 0;
+				} else {
+					t.inverseMultiple = inverseMultiple;
+				}
+				tunings.push_back(t);
 			}
 		}
 
-		// Build the program
-		std::cout << "  Program building ..." << std::flush;
-		const std::string strBuildOptions = "-D PROFANITY_INVERSE_SIZE=" + toString(inverseSize) + " -D PROFANITY_MAX_SCORE=" + toString(PROFANITY_MAX_SCORE);
-		if (printResult(clBuildProgram(clProgram, vDevices.size(), vDevices.data(), strBuildOptions.c_str(), NULL, NULL)))
-		{
+		DispatchConfig dcfg;
+		dcfg.mode = mode;
+		dcfg.unsafeDirectKeyMode = bUnsafeDirectKey;
+		dcfg.basePublicKey = basePub;
+		dcfg.basePublicKeyHex = basePubHex;
+		dcfg.quitCount = bBenchmark ? 0 : quitCount;
+		dcfg.durationSeconds = durationSeconds;
+		dcfg.benchmarkMode = bBenchmark;
+		dcfg.enableProfiling = bProfile || bBenchmark;
+		dcfg.quiet = bQuiet;
+		dcfg.useCache = !bNoCache;
+		dcfg.cacheDir = cacheDir;
+		dcfg.outputFile = outputFile;
+		dcfg.exportKeyFile = exportKeyPath;
+		dcfg.showPrivateKey = bShowPrivateKey;
+
+		Dispatcher dispatcher(activeDevices, tunings, dcfg);
+		const auto summary = dispatcher.run(&g_signalStop);
+
+		if (!summary.errors.empty() || summary.verificationFailures > 0) {
+			for (const auto &e : summary.errors) {
+				std::cerr << "Error: " << e << "\n";
+			}
 			return 1;
 		}
 
-		// Save binary to improve future start times
-		if (!bUsedCache && !bNoCache)
-		{
-			std::cout << "  Program saving ..." << std::flush;
-			auto binaries = getBinaries(clProgram);
-			for (size_t i = 0; i < binaries.size(); ++i)
-			{
-				std::ofstream fileOut(getDeviceCacheFilename(vDevices[i], inverseSize), std::ios::binary);
-				fileOut.write(binaries[i].data(), binaries[i].size());
+		if (bBenchmark) {
+			printBenchmarkReport(summary, "");
+		} else if (!bQuiet) {
+			std::cout << "\n搜索结束: 复核命中=" << summary.verifiedHits
+			          << ", 总计算量=" << summary.totalHashes
+			          << ", 平均总速=" << Dispatcher::formatSpeed(summary.totalHashesPerSecond)
+			          << ", 耗时=" << std::fixed << std::setprecision(2) << summary.elapsedSeconds << "s\n";
+			if (summary.droppedHits > 0) {
+				std::cout << "  提示: 单轮缓冲区溢出未记录命中数=" << summary.droppedHits << "\n";
 			}
-			std::cout << "Done" << std::endl;
+			if (!bUnsafeDirectKey && summary.verifiedHits > 0) {
+				std::cout << "  下一步（本地离线还原最终私钥）：\n"
+				          << "    ./TronAddressGen --recover --key-file <base_key.json> "
+				          << (outputFile.empty() ? "--offset <OFFSET> --expected-address <ADDR>" : ("--results-file " + outputFile))
+				          << " --export-key final_keys.json\n";
+			}
 		}
-
-		std::cout << std::endl;
-
-		Dispatcher d(clContext, clProgram, mode, worksizeMax == 0 ? inverseSize * inverseMultiple : worksizeMax, inverseSize, inverseMultiple, quitCount, outputFile, postUrl);
-
-		for (auto &i : vDevices)
-		{
-			d.addDevice(i, worksizeLocal, mDeviceIndex[i]);
-		}
-
-		d.run();
-		clReleaseContext(clContext);
 		return 0;
+#endif
+	} catch (const std::exception &e) {
+		std::cerr << "Error: " << e.what() << "\n";
+		return 1;
+	} catch (...) {
+		std::cerr << "Error: unknown fatal exception occurred.\n";
+		return 1;
 	}
-	catch (std::runtime_error &e)
-	{
-		std::cout << "std::runtime_error - " << e.what() << std::endl;
-	}
-	catch (...)
-	{
-		std::cout << "unknown exception occured" << std::endl;
-	}
-
-	return 1;
 }

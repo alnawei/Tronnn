@@ -1,625 +1,855 @@
-#include "Dispatcher.hpp"
-#include "picosha2.h"
-// Includes
-#include <stdexcept>
-#include <iostream>
-#include <thread>
-#include <sstream>
-#include <iomanip>
-#include <random>
-#include <algorithm>
+#ifndef TRON_NO_OPENCL
 
+#include "Dispatcher.hpp"
+#include "CryptoSecure.hpp"
+#include "TronAddress.hpp"
+#include "kernel_keccak.hpp"
+#include "kernel_profanity.hpp"
+#include "kernel_sha256.hpp"
 #include "precomp.hpp"
 
-static const uint8_t base58Alphabet[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
 
-static std::string base58Encode(const std::vector<uint8_t> &data)
-{
-	std::vector<uint8_t> digits((data.size() * 138 / 100) + 1);
-	size_t digitslen = 1;
-	for (size_t i = 0; i < data.size(); i++)
-	{
-		uint32_t carry = static_cast<uint32_t>(data[i]);
-		for (size_t j = 0; j < digitslen; j++)
-		{
-			carry = carry + static_cast<uint32_t>(digits[j] << 8);
-			digits[j] = static_cast<uint8_t>(carry % 58);
-			carry /= 58;
-		}
-		for (; carry; carry /= 58)
-		{
-			digits[digitslen++] = static_cast<uint8_t>(carry % 58);
-		}
-	}
-	std::string result;
-	for (size_t i = 0; i < (data.size() - 1) && !data[i]; i++)
-	{
-		result.push_back(base58Alphabet[0]);
-	}
-	for (size_t i = 0; i < digitslen; i++)
-	{
-		result.push_back(base58Alphabet[digits[digitslen - 1 - i]]);
-	}
-	return result;
-}
+namespace {
 
-static std::string hexToStr(const std::string &str)
-{
-	std::string result;
-	for (size_t i = 0; i < str.length(); i += 2)
-	{
-		std::string byte = str.substr(i, 2);
-		char chr = (char)(int)strtol(byte.c_str(), NULL, 16);
-		result.push_back(chr);
-	}
-	return result;
-}
-
-static std::string toHex(const uint8_t *const s, const size_t len)
-{
-	std::string b("0123456789abcdef");
-	std::string r;
-
-	for (size_t i = 0; i < len; ++i)
-	{
-		const unsigned char h = s[i] / 16;
-		const unsigned char l = s[i] % 16;
-		r = r + b.substr(h, 1) + b.substr(l, 1);
-	}
-
+cl_ulong4 toClUlong4(const std::array<uint64_t, 4> &lanes) noexcept {
+	cl_ulong4 r{};
+	r.s[0] = lanes[0];
+	r.s[1] = lanes[1];
+	r.s[2] = lanes[2];
+	r.s[3] = lanes[3];
 	return r;
 }
 
-static std::string toTron(const std::string &str)
-{
-	std::string tronHex = "41" + str;
-	std::string tronFirstHashStr = hexToStr(tronHex);
-	std::string tronFirstHashRes = picosha2::hash256_hex_string(tronFirstHashStr);
-	std::string tronSecondHashStr = hexToStr(tronFirstHashRes);
-	std::string tronSecondHashRes = picosha2::hash256_hex_string(tronSecondHashStr);
-	std::string tronChecksum = tronSecondHashRes.substr(0, 8);
-	std::string tronAddressHex = tronHex + tronChecksum;
-	std::string tronAddressStr = hexToStr(tronAddressHex);
-	std::vector<uint8_t> vec(tronAddressStr.c_str(), tronAddressStr.c_str() + tronAddressStr.size());
-	std::string tronAddressBase58 = base58Encode(vec);
-	return tronAddressBase58;
-}
-
-unsigned int getKernelExecutionTimeMicros(cl_event &e)
-{
-	cl_ulong timeStart = 0, timeEnd = 0;
-	clWaitForEvents(1, &e);
-	clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_START, sizeof(timeStart), &timeStart, NULL);
-	clGetEventProfilingInfo(e, CL_PROFILING_COMMAND_END, sizeof(timeEnd), &timeEnd, NULL);
-	return (timeEnd - timeStart) / 1000;
-}
-
-Dispatcher::OpenCLException::OpenCLException(
-	const std::string s,
-	const cl_int res)
-	: std::runtime_error(s + " (res = " + toString(res) + ")"),
-	  m_res(res)
-{
-}
-
-void Dispatcher::OpenCLException::OpenCLException::throwIfError(const std::string s, const cl_int res)
-{
-	if (res != CL_SUCCESS)
-	{
-		throw OpenCLException(s, res);
-	}
-}
-
-cl_command_queue Dispatcher::Device::createQueue(cl_context &clContext, cl_device_id &clDeviceId)
-{
-	// nVidia CUDA Toolkit 10.1 only supports OpenCL 1.2 so we revert back to older functions for compatability
-#ifdef PROFANITY_DEBUG
-	cl_command_queue_properties p = CL_QUEUE_PROFILING_ENABLE;
-#else
-	cl_command_queue_properties p = NULL;
-#endif
-
-#ifdef CL_VERSION_2_0
-	const cl_command_queue ret = clCreateCommandQueueWithProperties(clContext, clDeviceId, &p, NULL);
-#else
-	const cl_command_queue ret = clCreateCommandQueue(clContext, clDeviceId, p, NULL);
-#endif
-	return ret == NULL ? throw std::runtime_error("failed to create command queue") : ret;
-}
-
-cl_kernel Dispatcher::Device::createKernel(cl_program &clProgram, const std::string s)
-{
-	cl_kernel ret = clCreateKernel(clProgram, s.c_str(), NULL);
-	return ret == NULL ? throw std::runtime_error("failed to create kernel \"" + s + "\"") : ret;
-}
-
-cl_ulong4 Dispatcher::Device::createSeed()
-{
-#ifdef PROFANITY_DEBUG
-	cl_ulong4 r;
-	r.s[0] = 1;
-	r.s[1] = 1;
-	r.s[2] = 1;
-	r.s[3] = 1;
+cl_ulong4 uint256ToClUlong4(const tron::Uint256 &v) noexcept {
+	cl_ulong4 r{};
+	r.s[0] = v.d[0];
+	r.s[1] = v.d[1];
+	r.s[2] = v.d[2];
+	r.s[3] = v.d[3];
 	return r;
-#else
-	// Randomize private keys
-	std::random_device rd;
-	std::mt19937_64 eng1(rd());
-	std::mt19937_64 eng2(rd());
-	std::mt19937_64 eng3(rd());
-	std::mt19937_64 eng4(rd());
-	std::uniform_int_distribution<cl_ulong> distr;
-
-	cl_ulong4 r;
-	r.s[0] = distr(eng1);
-	r.s[1] = distr(eng2);
-	r.s[2] = distr(eng3);
-	r.s[3] = distr(eng4);
-	return r;
-#endif
 }
 
-Dispatcher::Device::Device(
-	Dispatcher &parent,
-	cl_context &clContext,
-	cl_program &clProgram,
-	cl_device_id clDeviceId,
-	const size_t worksizeLocal,
-	const size_t size,
-	const size_t index,
-	const Mode &mode)
-	: m_parent(parent),
-	  m_index(index),
-	  m_clDeviceId(clDeviceId),
-	  m_worksizeLocal(worksizeLocal),
-	  m_clScoreMax(0),
-	  m_clQueue(createQueue(clContext, clDeviceId)),
-	  m_kernelInit(createKernel(clProgram, "profanity_init")),
-	  m_kernelInverse(createKernel(clProgram, "profanity_inverse")),
-	  m_kernelIterate(createKernel(clProgram, "profanity_iterate")),
-	  m_kernelScore(createKernel(clProgram, "profanity_score_matching")),
-	  m_memPrecomp(clContext, m_clQueue, CL_MEM_READ_ONLY | CL_MEM_HOST_WRITE_ONLY, sizeof(g_precomp), g_precomp),
-	  m_memPointsDeltaX(clContext, m_clQueue, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, size, true),
-	  m_memInversedNegativeDoubleGy(clContext, m_clQueue, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, size, true),
-	  m_memPrevLambda(clContext, m_clQueue, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, size, true),
-	  m_memResult(clContext, m_clQueue, CL_MEM_READ_WRITE | CL_MEM_HOST_READ_ONLY, PROFANITY_MAX_SCORE + 1),
-	  m_memData1(clContext, m_clQueue, CL_MEM_READ_ONLY | CL_MEM_HOST_WRITE_ONLY, 20 * mode.matchingCount),
-	  m_memData2(clContext, m_clQueue, CL_MEM_READ_ONLY | CL_MEM_HOST_WRITE_ONLY, 20 * mode.matchingCount),
-	  m_clSeed(createSeed()),
-	  m_round(0),
-	  m_speed(PROFANITY_SPEEDSAMPLES),
-	  m_sizeInitialized(0),
-	  m_eventFinished(NULL)
-{
-}
+void enqueueChunked(
+	cl_command_queue queue,
+	cl_kernel kernel,
+	size_t totalGlobal,
+	size_t worksizeMax,
+	size_t &worksizeLocal,
+	size_t deviceIndex,
+	bool quiet,
+	cl_event *lastEventOut = nullptr) {
+	const size_t maxChunk = (worksizeMax == 0) ? totalGlobal : worksizeMax;
+	size_t offset = 0;
+	while (offset < totalGlobal) {
+		const size_t runSize = std::min(totalGlobal - offset, maxChunk);
+		const bool isLast = (offset + runSize >= totalGlobal);
+		cl_event *evPtr = (isLast ? lastEventOut : nullptr);
 
-Dispatcher::Device::~Device()
-{
-}
-
-Dispatcher::Dispatcher(cl_context &clContext,
-					   cl_program &clProgram,
-					   const Mode mode,
-					   const size_t worksizeMax,
-					   const size_t inverseSize,
-					   const size_t inverseMultiple,
-					   const cl_uchar clScoreQuit,
-					   const std::string &outputFile,
-					   const std::string &postUrl)
-	: m_clContext(clContext),
-	  m_clProgram(clProgram),
-	  m_mode(mode),
-	  m_worksizeMax(worksizeMax),
-	  m_inverseSize(inverseSize),
-	  m_size(inverseSize * inverseMultiple),
-	  m_clScoreMax(mode.score),
-	  m_clScoreQuit(clScoreQuit),
-	  m_outputFile(outputFile),
-	  m_postUrl(postUrl),
-	  m_eventFinished(NULL),
-	  m_countPrint(0)
-{
-}
-
-Dispatcher::~Dispatcher()
-{
-}
-
-void Dispatcher::addDevice(
-	cl_device_id clDeviceId,
-	const size_t worksizeLocal,
-	const size_t index)
-{
-	Device *pDevice = new Device(*this, m_clContext, m_clProgram, clDeviceId, worksizeLocal, m_size, index, m_mode);
-	m_vDevices.push_back(pDevice);
-}
-
-void Dispatcher::run()
-{
-	m_eventFinished = clCreateUserEvent(m_clContext, NULL);
-	timeStart = std::chrono::steady_clock::now();
-
-	init();
-
-	const auto timeInitialization = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - timeStart).count();
-	std::cout << "  Initialization time: " << timeInitialization << " seconds" << std::endl;
-
-	m_quit = false;
-	m_countRunning = m_vDevices.size();
-
-	std::cout << std::endl;
-	std::cout << "��ʼִ��..." << std::endl;
-	std::cout << "  �õ�ַǰ���ǵ���֤�´�ӡ������˽Կ����ɵ�ƱƵ�ֱ����ȥ��" << std::endl;
-	std::cout << "  Please make sure the program you are running is download from: https://github.com/GG4mida/profanity-tron" << std::endl;
-	std::cout << "  �мǶ�ǩ���мǶ�ǩ���мǶ�ǩ����Ҫ��˵����" << std::endl;
-	std::cout << std::endl;
-
-	for (auto it = m_vDevices.begin(); it != m_vDevices.end(); ++it)
-	{
-		dispatch(*(*it));
-	}
-
-	clWaitForEvents(1, &m_eventFinished);
-	clReleaseEvent(m_eventFinished);
-	m_eventFinished = NULL;
-}
-
-void Dispatcher::init()
-{
-	std::cout << "��ʼ��:" << std::endl;
-	std::cout << "  ����ʱ�䲻Ӧ�ó���1����..." << std::endl;
-
-	const auto deviceCount = m_vDevices.size();
-	m_sizeInitTotal = m_size * deviceCount;
-	m_sizeInitDone = 0;
-
-	cl_event *const pInitEvents = new cl_event[deviceCount];
-
-	for (size_t i = 0; i < deviceCount; ++i)
-	{
-		pInitEvents[i] = clCreateUserEvent(m_clContext, NULL);
-		m_vDevices[i]->m_eventFinished = pInitEvents[i];
-		initBegin(*m_vDevices[i]);
-	}
-
-	clWaitForEvents(deviceCount, pInitEvents);
-	for (size_t i = 0; i < deviceCount; ++i)
-	{
-		m_vDevices[i]->m_eventFinished = NULL;
-		clReleaseEvent(pInitEvents[i]);
-	}
-
-	delete[] pInitEvents;
-}
-
-void Dispatcher::initBegin(Device &d)
-{
-	// Set mode data
-	for (auto i = 0; i < m_mode.matchingCount * 20; ++i)
-	{
-		d.m_memData1[i] = m_mode.data1[i];
-		d.m_memData2[i] = m_mode.data2[i];
-	}
-
-	// Write precompute table and mode data
-	d.m_memPrecomp.write(true);
-	d.m_memData1.write(true);
-	d.m_memData2.write(true);
-
-	// Kernel arguments - profanity_begin
-	d.m_memPrecomp.setKernelArg(d.m_kernelInit, 0);
-	d.m_memPointsDeltaX.setKernelArg(d.m_kernelInit, 1);
-	d.m_memPrevLambda.setKernelArg(d.m_kernelInit, 2);
-	d.m_memResult.setKernelArg(d.m_kernelInit, 3);
-	CLMemory<cl_ulong4>::setKernelArg(d.m_kernelInit, 4, d.m_clSeed);
-
-	// Kernel arguments - profanity_inverse
-	d.m_memPointsDeltaX.setKernelArg(d.m_kernelInverse, 0);
-	d.m_memInversedNegativeDoubleGy.setKernelArg(d.m_kernelInverse, 1);
-
-	// Kernel arguments - profanity_iterate
-	d.m_memPointsDeltaX.setKernelArg(d.m_kernelIterate, 0);
-	d.m_memInversedNegativeDoubleGy.setKernelArg(d.m_kernelIterate, 1);
-	d.m_memPrevLambda.setKernelArg(d.m_kernelIterate, 2);
-
-	// Kernel arguments - profanity_score_*
-	d.m_memInversedNegativeDoubleGy.setKernelArg(d.m_kernelScore, 0);
-	d.m_memResult.setKernelArg(d.m_kernelScore, 1);
-	d.m_memData1.setKernelArg(d.m_kernelScore, 2);
-	d.m_memData2.setKernelArg(d.m_kernelScore, 3);
-	CLMemory<cl_uchar>::setKernelArg(d.m_kernelScore, 4, d.m_clScoreMax);
-	CLMemory<cl_uchar>::setKernelArg(d.m_kernelScore, 5, m_mode.matchingCount);
-	CLMemory<cl_uchar>::setKernelArg(d.m_kernelScore, 6, m_mode.prefixCount);
-	CLMemory<cl_uchar>::setKernelArg(d.m_kernelScore, 7, m_mode.suffixCount);
-
-	// Seed device
-	initContinue(d);
-}
-
-void Dispatcher::initContinue(Device &d)
-{
-	size_t sizeLeft = m_size - d.m_sizeInitialized;
-	const size_t sizeInitLimit = m_size / 20;
-
-	// Print progress
-	const size_t percentDone = m_sizeInitDone * 100 / m_sizeInitTotal;
-	std::cout << "  " << percentDone << "%\r" << std::flush;
-
-	if (sizeLeft)
-	{
-		cl_event event;
-		const size_t sizeRun = (std::min)(sizeInitLimit, (std::min)(sizeLeft, m_worksizeMax));
-		const auto resEnqueue = clEnqueueNDRangeKernel(d.m_clQueue, d.m_kernelInit, 1, &d.m_sizeInitialized, &sizeRun, NULL, 0, NULL, &event);
-		OpenCLException::throwIfError("kernel queueing failed during initilization", resEnqueue);
-
-		// See: https://www.khronos.org/registry/OpenCL/sdk/1.2/docs/man/xhtml/clSetEventCallback.html
-		// If an application needs to wait for completion of a routine from the above list in a callback, please use the non-blocking form of the function, and
-		// assign a completion callback to it to do the remainder of your work. Note that when a callback (or other code) enqueues commands to a command-queue,
-		// the commands are not required to begin execution until the queue is flushed. In standard usage, blocking enqueue calls serve this role by implicitly
-		// flushing the queue. Since blocking calls are not permitted in callbacks, those callbacks that enqueue commands on a command queue should either call
-		// clFlush on the queue before returning or arrange for clFlush to be called later on another thread.
-		clFlush(d.m_clQueue);
-
-		std::lock_guard<std::mutex> lock(m_mutex);
-		d.m_sizeInitialized += sizeRun;
-		m_sizeInitDone += sizeRun;
-
-		const auto resCallback = clSetEventCallback(event, CL_COMPLETE, staticCallback, &d);
-		OpenCLException::throwIfError("failed to set custom callback during initialization", resCallback);
-	}
-	else
-	{
-		// Printing one whole string at once helps in avoiding garbled output when executed in parallell
-		const std::string strOutput = "  GPU-" + toString(d.m_index) + " initialized ...Done";
-		std::cout << strOutput << std::endl;
-		clSetUserEventStatus(d.m_eventFinished, CL_COMPLETE);
-	}
-}
-
-void Dispatcher::enqueueKernelDevice(Device &d, cl_kernel &clKernel, size_t worksizeGlobal, cl_event *pEvent = NULL)
-{
-	try
-	{
-		enqueueKernel(d.m_clQueue, clKernel, worksizeGlobal, d.m_worksizeLocal, pEvent);
-	}
-	catch (OpenCLException &e)
-	{
-		// If local work size is invalid, abandon it and let implementation decide
-		if ((e.m_res == CL_INVALID_WORK_GROUP_SIZE || e.m_res == CL_INVALID_WORK_ITEM_SIZE) && d.m_worksizeLocal != 0)
-		{
-			std::cout << std::endl
-					  << "warning: local work size abandoned on GPU" << d.m_index << std::endl;
-			d.m_worksizeLocal = 0;
-			enqueueKernel(d.m_clQueue, clKernel, worksizeGlobal, d.m_worksizeLocal, pEvent);
+		size_t localUse = worksizeLocal;
+		if (localUse > 0 && (runSize % localUse) != 0) {
+			localUse = 0;
 		}
-		else
-		{
-			throw;
-		}
-	}
-}
+		const size_t *pLocal = (localUse == 0) ? nullptr : &localUse;
+		const size_t *pOffset = (offset == 0) ? nullptr : &offset;
 
-void Dispatcher::enqueueKernel(cl_command_queue &clQueue, cl_kernel &clKernel, size_t worksizeGlobal, const size_t worksizeLocal, cl_event *pEvent = NULL)
-{
-	const size_t worksizeMax = m_worksizeMax;
-	size_t worksizeOffset = 0;
-	while (worksizeGlobal)
-	{
-		const size_t worksizeRun = (std::min)(worksizeGlobal, worksizeMax);
-		const size_t *const pWorksizeLocal = (worksizeLocal == 0 ? NULL : &worksizeLocal);
-		const auto res = clEnqueueNDRangeKernel(clQueue, clKernel, 1, &worksizeOffset, &worksizeRun, pWorksizeLocal, 0, NULL, pEvent);
-		OpenCLException::throwIfError("kernel queueing failed", res);
-
-		worksizeGlobal -= worksizeRun;
-		worksizeOffset += worksizeRun;
-	}
-}
-
-void Dispatcher::dispatch(Device &d)
-{
-	cl_event event;
-	d.m_memResult.read(false, &event);
-#ifdef PROFANITY_DEBUG
-	cl_event eventInverse;
-	cl_event eventIterate;
-	enqueueKernelDevice(d, d.m_kernelInverse, m_size / m_inverseSize, &eventInverse);
-	enqueueKernelDevice(d, d.m_kernelIterate, m_size, &eventIterate);
-#else
-	enqueueKernelDevice(d, d.m_kernelInverse, m_size / m_inverseSize);
-	enqueueKernelDevice(d, d.m_kernelIterate, m_size);
-#endif
-	enqueueKernelDevice(d, d.m_kernelScore, m_size);
-	clFlush(d.m_clQueue);
-#ifdef PROFANITY_DEBUG
-	// We're actually not allowed to call clFinish here because this function is ultimately asynchronously called by OpenCL.
-	// However, this happens to work on my computer and it's not really intended for release, just something to aid me in
-	// optimizations.
-	clFinish(d.m_clQueue);
-	std::cout << "Timing: profanity_inverse = " << getKernelExecutionTimeMicros(eventInverse) << "us, profanity_iterate = " << getKernelExecutionTimeMicros(eventIterate) << "us" << std::endl;
-#endif
-	const auto res = clSetEventCallback(event, CL_COMPLETE, staticCallback, &d);
-	OpenCLException::throwIfError("failed to set custom callback", res);
-}
-
-static void writeResult(const std::string &privateKey, const std::string &address, const std::string &outputFile)
-{
-	if (!outputFile.empty())
-	{
-		std::ofstream fileStream(outputFile, std::ios_base::app);
-		if (!fileStream.is_open())
-		{
-			std::cerr << "Error: failed to open result file " << outputFile << " :<" << std::endl;
-			return;
-		}
-
-		std::string content = privateKey + "," + address + "\n";
-		fileStream << content;
-		fileStream.close();
-	}
-}
-
-static size_t handlePostOutput(void *ptr, size_t size, size_t nmemb, void *stream)
-{
-	(void)ptr;
-	(void)stream;
-	return size * nmemb;
-}
-
-static void printResult(
-	cl_ulong4 seed,
-	cl_ulong round,
-	result r,
-	cl_uchar score,
-	const std::chrono::time_point<std::chrono::steady_clock> &timeStart,
-	const Mode &mode,
-	const std::string &outputFile = NULL,
-	const std::string &postUrl = NULL)
-{
-	// Time delta
-	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - timeStart).count();
-
-	// Format private key
-	cl_ulong carry = 0;
-	cl_ulong4 seedRes;
-
-	seedRes.s[0] = seed.s[0] + round;
-	carry = seedRes.s[0] < round;
-	seedRes.s[1] = seed.s[1] + carry;
-	carry = !seedRes.s[1];
-	seedRes.s[2] = seed.s[2] + carry;
-	carry = !seedRes.s[2];
-	seedRes.s[3] = seed.s[3] + carry + r.foundId;
-
-	std::ostringstream ss;
-	ss << std::hex << std::setfill('0');
-	ss << std::setw(16) << seedRes.s[3] << std::setw(16) << seedRes.s[2] << std::setw(16) << seedRes.s[1] << std::setw(16) << seedRes.s[0];
-	const std::string strPrivate = ss.str();
-
-	// Format public key
-	const std::string strPublic = toHex(r.foundHash, 20);
-
-	// Format public key for tron
-	const std::string strPublicTron = toTron(strPublic);
-
-	// Print
-	const std::string strVT100ClearLine = "\33[2K\r";
-	std::cout << strVT100ClearLine << "  Time: " << std::setw(5) << seconds << "s Private: " << strPrivate << " Address:" << strPublicTron << std::endl;
-
-	if (!outputFile.empty())
-	{
-		writeResult(strPrivate, strPublicTron, outputFile);
-	}
-}
-
-void Dispatcher::handleResult(Device &d)
-{
-	for (auto i = PROFANITY_MAX_SCORE; i > m_clScoreMax; --i)
-	{
-		result &r = d.m_memResult[i];
-
-		if (r.found > 0 && i >= d.m_clScoreMax)
-		{
-			d.m_clScoreMax = i;
-			CLMemory<cl_uchar>::setKernelArg(d.m_kernelScore, 4, d.m_clScoreMax);
-
-			std::lock_guard<std::mutex> lock(m_mutex);
-			if (i >= m_clScoreMax)
-			{
-
-				m_clScoreMax = i;
-
-				if ((m_clScoreQuit && i >= m_clScoreQuit) || m_clScoreMax >= PROFANITY_MAX_SCORE)
-				{
-					m_quit = true;
-				}
-
-				printResult(d.m_clSeed, d.m_round, r, i, timeStart, m_mode, m_outputFile, m_postUrl);
+		cl_int res = clEnqueueNDRangeKernel(queue, kernel, 1, pOffset, &runSize, pLocal, 0, nullptr, evPtr);
+		if ((res == CL_INVALID_WORK_GROUP_SIZE || res == CL_INVALID_WORK_ITEM_SIZE) && worksizeLocal != 0) {
+			if (!quiet) {
+				std::cerr << "\n[WARN] 设备 #" << deviceIndex << " 不支持 local work size=" << worksizeLocal
+				          << "，已自动回退为驱动默认工作组大小。\n";
 			}
-
-			break;
+			worksizeLocal = 0;
+			res = clEnqueueNDRangeKernel(queue, kernel, 1, pOffset, &runSize, nullptr, 0, nullptr, evPtr);
 		}
+		ocl::OpenCLException::throwIfError("clEnqueueNDRangeKernel failed", res);
+		offset += runSize;
 	}
 }
 
-void Dispatcher::onEvent(cl_event event, cl_int status, Device &d)
-{
-	if (status != CL_COMPLETE)
-	{
-		std::cout << "Dispatcher::onEvent - Got bad status: " << status << std::endl;
-	}
-	else if (d.m_eventFinished != NULL)
-	{
-		initContinue(d);
-	}
-	else
-	{
-		++d.m_round;
-		handleResult(d);
-		bool bDispatch = true;
-		{
-			std::lock_guard<std::mutex> lock(m_mutex);
-			d.m_speed.sample(m_size);
-			printSpeed();
-
-			if (m_quit)
-			{
-				bDispatch = false;
-				if (--m_countRunning == 0)
-				{
-					clSetUserEventStatus(m_eventFinished, CL_COMPLETE);
-				}
-			}
-		}
-
-		if (bDispatch)
-		{
-			dispatch(d);
-		}
-	}
-}
-
-void Dispatcher::printSpeed()
-{
-	++m_countPrint;
-	if (m_countPrint > m_vDevices.size())
-	{
-		std::string strGPUs;
-		double speedTotal = 0;
-		unsigned int i = 0;
-		for (auto &e : m_vDevices)
-		{
-			const auto curSpeed = e->m_speed.getSpeed();
-			speedTotal += curSpeed;
-			strGPUs += " GPU" + toString(e->m_index) + ": " + formatSpeed(curSpeed);
-			++i;
-		}
-
-		const std::string strVT100ClearLine = "\33[2K\r";
-		std::cerr << strVT100ClearLine << "����: " << formatSpeed(speedTotal) << " -" << strGPUs << '\r' << std::flush;
-		m_countPrint = 0;
-	}
-}
-
-void CL_CALLBACK Dispatcher::staticCallback(cl_event event, cl_int event_command_exec_status, void *user_data)
-{
-	Device *const pDevice = static_cast<Device *>(user_data);
-	pDevice->m_parent.onEvent(event, event_command_exec_status, *pDevice);
-	clReleaseEvent(event);
-}
-
-std::string Dispatcher::formatSpeed(double f)
-{
-	const std::string S = " KMGT";
-
-	unsigned int index = 0;
-	while (f > 1000.0f && index < S.size())
-	{
-		f /= 1000.0f;
-		++index;
-	}
-
+std::string buildOptionsForTuning(const DeviceTuning &tuning) {
 	std::ostringstream ss;
-	ss << std::fixed << std::setprecision(3) << (double)f << " " << S[index] << "H/s";
+	ss << "-D PROFANITY_INVERSE_SIZE=" << tuning.inverseSize
+	   << " -D PROFANITY_HIT_CAPACITY=" << PROFANITY_HIT_CAPACITY;
 	return ss.str();
 }
+
+// Validates that the 3 large scratch buffers fit safely inside device global memory and max alloc size.
+bool tuningFitsDevice(const ocl::DeviceInfo &dev, const DeviceTuning &tuning, std::string *reasonOut = nullptr) {
+	if (tuning.inverseSize == 0 || tuning.inverseSize > 1024) {
+		if (reasonOut) *reasonOut = "inverse-size must be in [1, 1024]";
+		return false;
+	}
+	if (tuning.inverseMultiple == 0) {
+		if (reasonOut) *reasonOut = "inverse-multiple must be >= 1";
+		return false;
+	}
+	const uint64_t roundSize = static_cast<uint64_t>(tuning.inverseSize) * static_cast<uint64_t>(tuning.inverseMultiple);
+	if (roundSize > tron::OFFSET_MAX_ROUND_SIZE) {
+		if (reasonOut) *reasonOut = "inverse-size * inverse-multiple exceeds 2^32 offset addressing range";
+		return false;
+	}
+	const uint64_t singleBufBytes = roundSize * sizeof(mp_number);
+	const uint64_t totalScratchBytes = singleBufBytes * 3ULL + sizeof(g_precomp) + 64ULL * 1024ULL;
+
+	if (dev.maxMemAllocBytes > 0 && singleBufBytes > dev.maxMemAllocBytes) {
+		if (reasonOut) *reasonOut = "single scratch buffer exceeds CL_DEVICE_MAX_MEM_ALLOC_SIZE";
+		return false;
+	}
+	if (dev.globalMemBytes > 0 && totalScratchBytes > (dev.globalMemBytes * 85ULL) / 100ULL) {
+		if (reasonOut) *reasonOut = "total scratch buffers exceed 85% of device global memory";
+		return false;
+	}
+	return true;
+}
+
+} // namespace
+
+std::string Dispatcher::fullKernelSource() {
+	return kernel_keccak + "\n" + kernel_sha256 + "\n" + kernel_profanity;
+}
+
+std::string Dispatcher::formatSpeed(double f) {
+	static const char *units[] = {"H/s", "KH/s", "MH/s", "GH/s", "TH/s"};
+	size_t index = 0;
+	while (f >= 1000.0 && index < 4) {
+		f /= 1000.0;
+		++index;
+	}
+	std::ostringstream ss;
+	ss << std::fixed << std::setprecision(3) << f << " " << units[index];
+	return ss.str();
+}
+
+Dispatcher::Dispatcher(
+	const std::vector<ocl::DeviceInfo> &devices,
+	const std::vector<DeviceTuning> &tunings,
+	DispatchConfig config)
+	: m_devices(devices),
+	  m_tunings(tunings),
+	  m_config(std::move(config)) {
+	if (m_devices.empty()) {
+		throw std::invalid_argument("Dispatcher requires at least one OpenCL device");
+	}
+	if (m_tunings.size() != m_devices.size()) {
+		throw std::invalid_argument("Dispatcher device tuning count must match device count");
+	}
+	if (!m_config.unsafeDirectKeyMode && !tron::isOnCurve(m_config.basePublicKey)) {
+		throw std::invalid_argument("Dispatcher public-key mode requires a valid secp256k1 point P0");
+	}
+	if (m_config.mode.empty()) {
+		throw std::invalid_argument("Dispatcher requires at least one matching rule");
+	}
+	for (size_t i = 0; i < m_devices.size(); ++i) {
+		if (m_devices[i].index >= tron::OFFSET_MAX_DEVICES) {
+			throw std::invalid_argument("Device index exceeds maximum offset partition slots");
+		}
+		std::string reason;
+		if (!tuningFitsDevice(m_devices[i], m_tunings[i], &reason)) {
+			throw std::invalid_argument(
+				"Invalid tuning for device #" + std::to_string(m_devices[i].index) + ": " + reason);
+		}
+	}
+}
+
+void Dispatcher::runDeviceWorker(
+	size_t slot,
+	const ocl::DeviceInfo &devInfo,
+	const DeviceTuning &tuningIn,
+	std::atomic<bool> &stopFlag,
+	std::atomic<uint64_t> &totalVerifiedHits,
+	std::atomic<uint64_t> &totalVerificationFailures,
+	std::atomic<uint64_t> &totalDroppedHits,
+	std::vector<std::atomic<uint64_t>> &deviceCounters,
+	std::vector<DeviceBenchmarkMetrics> &deviceMetrics,
+	std::atomic<size_t> &readyWorkers,
+	std::atomic<size_t> &finishedWorkers,
+	std::condition_variable &readyCv,
+	std::mutex &sharedMutex,
+	std::vector<tron::SearchHitRecord> &collectedHits,
+	std::vector<tron::RecoveredKeyRecord> &directModeKeys,
+	std::vector<std::string> &errors,
+	std::chrono::steady_clock::time_point globalStart) {
+	DeviceTuning tuning = tuningIn;
+	DeviceBenchmarkMetrics metrics;
+	metrics.deviceIndex = devInfo.index;
+	metrics.deviceName = devInfo.deviceName;
+	metrics.deviceType = ocl::deviceTypeToString(devInfo.deviceType);
+	metrics.computeUnits = devInfo.computeUnits;
+	metrics.globalMemBytes = devInfo.globalMemBytes;
+	metrics.tuning = tuning;
+
+	// Hold private seed securely in legacy direct mode so it is wiped on scope exit
+	tron::SecretKey32 legacyPrivateSeed;
+	std::array<uint64_t, 4> seedLanes{{0, 0, 0, 0}};
+
+	try {
+		const auto initStart = std::chrono::steady_clock::now();
+
+		// 1. Create per-device RAII context, queue, and program.
+		//    Serialize OpenCL program compilation & release across worker threads:
+		//    - Identical GPUs reuse the freshly written cache immediately instead of compiling N times in parallel.
+		//    - Avoids OpenCL runtime/driver compiler & dlhandle cache races (e.g. PoCL 5.0 multi-device).
+		static std::mutex s_oclLifecycleMutex;
+		ocl::ContextHandle ctx;
+		ocl::CommandQueueHandle queue;
+		ocl::ProgramHandle program;
+		ocl::KernelHandle kernelInit;
+		ocl::KernelHandle kernelInverse;
+		ocl::KernelHandle kernelIterate;
+
+		// Ensure RAII teardown of program/kernels/queue/context also runs serialized when exiting scope
+		struct ScopedLifecycleTeardown {
+			std::mutex &mtx;
+			ocl::KernelHandle &k1, &k2, &k3;
+			ocl::ProgramHandle &prog;
+			ocl::CommandQueueHandle &q;
+			ocl::ContextHandle &c;
+			~ScopedLifecycleTeardown() noexcept {
+				std::lock_guard<std::mutex> lk(mtx);
+				k3.reset();
+				k2.reset();
+				k1.reset();
+				prog.reset();
+				q.reset();
+				c.reset();
+			}
+		} lifecycleGuard{s_oclLifecycleMutex, kernelInit, kernelInverse, kernelIterate, program, queue, ctx};
+
+		bool usedCache = false;
+		std::string cacheWarn;
+		{
+			std::lock_guard<std::mutex> lk(s_oclLifecycleMutex);
+			ctx = ocl::createDeviceContext(devInfo.deviceId);
+			const bool profiling = m_config.enableProfiling || m_config.benchmarkMode;
+			queue = ocl::createCommandQueue(ctx.get(), devInfo.deviceId, profiling);
+
+			const std::string source = fullKernelSource();
+			const std::string buildOpts = buildOptionsForTuning(tuning);
+			program = ocl::buildProgramWithCache(
+				ctx.get(),
+				devInfo,
+				KERNEL_PROFANITY_VERSION,
+				source,
+				buildOpts,
+				m_config.useCache,
+				m_config.cacheDir,
+				&usedCache,
+				&cacheWarn);
+
+			// 2. Create RAII kernels
+			kernelInit = ocl::createKernel(
+				program.get(),
+				m_config.unsafeDirectKeyMode ? "profanity_init_direct" : "profanity_init_pubkey");
+			kernelInverse = ocl::createKernel(program.get(), "profanity_inverse");
+			kernelIterate = ocl::createKernel(program.get(), "profanity_iterate_tron");
+		}
+		const bool profiling = m_config.enableProfiling || m_config.benchmarkMode;
+		metrics.usedCache = usedCache;
+		if (!cacheWarn.empty() && !m_config.quiet) {
+			std::lock_guard<std::mutex> lk(sharedMutex);
+			std::cerr << "[WARN] " << cacheWarn << "\n";
+		}
+
+		// 3. Allocate RAII GPU buffers
+		const size_t size = tuning.roundSize();
+		const size_t worksizeMax = (tuning.worksizeMax == 0) ? size : tuning.worksizeMax;
+		const std::vector<tron_rule_gpu> gpuRules = m_config.mode.toGpuRules();
+		constexpr size_t RESULT_SLOTS = PROFANITY_HIT_CAPACITY + 1;
+
+		CLMemory<point> memPrecomp(
+			ctx.get(), queue.get(), CL_MEM_READ_ONLY | CL_MEM_HOST_WRITE_ONLY,
+			sizeof(g_precomp), g_precomp, "precomp");
+		CLMemory<mp_number> memPointsDeltaX(
+			ctx.get(), queue.get(), CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+			size, true, "pointsDeltaX");
+		CLMemory<mp_number> memInverse(
+			ctx.get(), queue.get(), CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+			size, true, "inversed");
+		CLMemory<mp_number> memPrevLambda(
+			ctx.get(), queue.get(), CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS,
+			size, true, "prevLambda");
+		CLMemory<result> memResult(
+			ctx.get(), queue.get(), CL_MEM_READ_WRITE,
+			RESULT_SLOTS, false, "result");
+		CLMemory<tron_rule_gpu> memRules(
+			ctx.get(), queue.get(), CL_MEM_READ_ONLY | CL_MEM_HOST_WRITE_ONLY,
+			gpuRules.size(), false, "rules");
+
+		for (size_t i = 0; i < gpuRules.size(); ++i) {
+			memRules[i] = gpuRules[i];
+		}
+		std::memset(memResult.data(), 0, memResult.size());
+
+		memPrecomp.write(true);
+		memRules.write(true);
+		memResult.write(true);
+
+		// 4. Generate collision-free seed
+		if (m_config.selfTestSeedOverride.has_value()) {
+			seedLanes = *m_config.selfTestSeedOverride;
+			seedLanes[3] = (static_cast<uint64_t>(devInfo.index) << tron::OFFSET_ID_BITS);
+		} else if (m_config.unsafeDirectKeyMode) {
+			// Legacy compatibility mode: still uses OS CSPRNG + rejection sampling + disjoint device slot!
+			// Top 16 bits zeroed so seed + round + (id << 192) < 2^240 < n and devices never collide.
+			seedLanes = tron::generateDeviceOffsetSeed(static_cast<uint32_t>(devInfo.index));
+			tron::Uint256 seedU256{{seedLanes[0], seedLanes[1], seedLanes[2], seedLanes[3]}};
+			legacyPrivateSeed.bytes = seedU256.toBeBytes();
+			tron::secureZero(&seedU256, sizeof(seedU256));
+		} else {
+			// Secure default mode: public offset seed (base private key NEVER exists in this process!)
+			seedLanes = tron::generateDeviceOffsetSeed(static_cast<uint32_t>(devInfo.index));
+		}
+
+		const cl_ulong4 clSeed = toClUlong4(seedLanes);
+
+		// Bind init kernel args
+		memPrecomp.setKernelArg(kernelInit.get(), 0);
+		memPointsDeltaX.setKernelArg(kernelInit.get(), 1);
+		memPrevLambda.setKernelArg(kernelInit.get(), 2);
+		memResult.setKernelArg(kernelInit.get(), 3);
+		CLMemory<cl_ulong4>::setKernelArg(kernelInit.get(), 4, clSeed);
+		if (!m_config.unsafeDirectKeyMode) {
+			const cl_ulong4 pubX = uint256ToClUlong4(m_config.basePublicKey.x);
+			const cl_ulong4 pubY = uint256ToClUlong4(m_config.basePublicKey.y);
+			CLMemory<cl_ulong4>::setKernelArg(kernelInit.get(), 5, pubX);
+			CLMemory<cl_ulong4>::setKernelArg(kernelInit.get(), 6, pubY);
+		}
+
+		// Bind inverse kernel args
+		memPointsDeltaX.setKernelArg(kernelInverse.get(), 0);
+		memInverse.setKernelArg(kernelInverse.get(), 1);
+
+		// Bind fused iterate+TRON scoring kernel args
+		const cl_uint ruleCount = static_cast<cl_uint>(gpuRules.size());
+		const cl_uint enablePrefixPre = m_config.mode.enablePrefixTop64Prefilter ? 1U : 0U;
+		const cl_uint suffixPreDepth = static_cast<cl_uint>(m_config.mode.suffixPrefilterDepth);
+		memPointsDeltaX.setKernelArg(kernelIterate.get(), 0);
+		memInverse.setKernelArg(kernelIterate.get(), 1);
+		memPrevLambda.setKernelArg(kernelIterate.get(), 2);
+		memResult.setKernelArg(kernelIterate.get(), 3);
+		memRules.setKernelArg(kernelIterate.get(), 4);
+		CLMemory<cl_uint>::setKernelArg(kernelIterate.get(), 5, ruleCount);
+		CLMemory<cl_uint>::setKernelArg(kernelIterate.get(), 6, enablePrefixPre);
+		CLMemory<cl_uint>::setKernelArg(kernelIterate.get(), 7, suffixPreDepth);
+
+		// 5. Chunked initialization (keeps GPU watchdog happy on multi-million batches while
+		//    avoiding tiny multi-launch overhead on smaller batches and checking stopFlag between chunks)
+		const size_t initChunkSize = std::max<size_t>(1, std::min(std::max<size_t>(65536, size / 20), worksizeMax));
+		size_t initialized = 0;
+		while (initialized < size && !stopFlag.load(std::memory_order_relaxed)) {
+			const size_t runSize = std::min(size - initialized, initChunkSize);
+			const size_t *pOffset = (initialized == 0) ? nullptr : &initialized;
+			ocl::OpenCLException::throwIfError(
+				"profanity_init enqueue failed",
+				clEnqueueNDRangeKernel(queue.get(), kernelInit.get(), 1, pOffset, &runSize, nullptr, 0, nullptr, nullptr));
+			ocl::OpenCLException::throwIfError("clFlush(init) failed", clFlush(queue.get()));
+			initialized += runSize;
+		}
+		ocl::OpenCLException::throwIfError("clFinish(init) failed", clFinish(queue.get()));
+
+		const auto initEnd = std::chrono::steady_clock::now();
+		metrics.initSeconds = std::chrono::duration<double>(initEnd - initStart).count();
+
+		if (!m_config.quiet) {
+			std::lock_guard<std::mutex> lk(sharedMutex);
+			std::cout << "  " << metrics.deviceType << "-" << devInfo.index << " (" << devInfo.deviceName
+			          << ") 初始化完成 (" << std::fixed << std::setprecision(2) << metrics.initSeconds
+			          << "s, 缓存=" << (usedCache ? "命中" : "重新编译") << ")\n"
+			          << std::flush;
+		}
+
+		// Synchronize all devices after initialization so timed searches/benchmarks start simultaneously
+		// without one device contending against another device's kernel compilation or init phase.
+		{
+			std::unique_lock<std::mutex> lk(sharedMutex);
+			readyWorkers.fetch_add(1, std::memory_order_acq_rel);
+			readyCv.notify_all();
+			readyCv.wait(lk, [&]() {
+				return readyWorkers.load(std::memory_order_acquire) >= m_devices.size() ||
+				       stopFlag.load(std::memory_order_relaxed);
+			});
+		}
+
+		// 6. Pipelined main search loop (one host thread per device; ZERO callbacks -> ZERO driver deadlocks!)
+		// Round semantics:
+		//   - Iteration 1: reads initial zeros -> round becomes 1; enqueues inverse+iterate (#1, computes seed+2)
+		//   - Iteration 2: reads #1 results -> round becomes 2 (matches seed+2!); enqueues #2 (seed+3)
+		//   - Iteration k: reads #(k-1) results -> round becomes k (matches seed+k!)
+		const auto loopStart = std::chrono::steady_clock::now();
+		uint64_t round = 0;
+		uint64_t inverseMicrosTotal = 0;
+		uint64_t iterateMicrosTotal = 0;
+		uint64_t profiledRounds = 0;
+		const cl_uint zeroCounter = 0U;
+
+		auto processCompletedRoundHits = [&](uint64_t completedRound) {
+			const uint32_t rawFoundCount = memResult[0].found;
+			if (rawFoundCount == 0 || m_config.benchmarkMode) {
+				return;
+			}
+			const uint32_t stored = std::min<uint32_t>(rawFoundCount, PROFANITY_HIT_CAPACITY);
+			if (rawFoundCount > stored) {
+				totalDroppedHits.fetch_add(rawFoundCount - stored, std::memory_order_relaxed);
+			}
+
+			for (uint32_t h = 1; h <= stored; ++h) {
+				if (stopFlag.load(std::memory_order_relaxed)) {
+					break;
+				}
+
+				const result &r = memResult[h];
+				const uint32_t ruleIdx = (r.found > 0) ? (r.found - 1U) : 0U;
+
+				// Reconstruct exact 256-bit offset / scalar with full overflow check
+				bool overflow256 = false;
+				tron::Uint256 scalarVal = tron::computeOffsetScalar(seedLanes, completedRound, r.foundId, &overflow256);
+
+				// MANDATORY INDEPENDENT CPU RE-DERIVATION AND VERIFICATION
+				bool cpuOk = false;
+				std::string derivedAddr;
+				std::array<uint8_t, 20> derivedHash20{};
+
+				if (!overflow256) {
+					std::optional<tron::SecpPoint> derivedPub;
+					if (m_config.unsafeDirectKeyMode) {
+						derivedPub = tron::derivePublicKey(scalarVal);
+					} else {
+						derivedPub = tron::deriveOffsetPublicKey(m_config.basePublicKey, scalarVal);
+					}
+
+					if (derivedPub) {
+						derivedHash20 = tron::publicKeyToHash20(*derivedPub);
+						derivedAddr = tron::hash20ToTronAddress(derivedHash20);
+						const bool hashMatches = (std::memcmp(derivedHash20.data(), r.foundHash, 20) == 0);
+						const bool ruleMatches = m_config.mode.matchesAddress(derivedAddr);
+						const auto addrCheck = tron::validateTronAddress(derivedAddr);
+						cpuOk = hashMatches && ruleMatches && addrCheck.formatValid && addrCheck.checksumValid;
+					}
+				}
+
+				if (!cpuOk) {
+					totalVerificationFailures.fetch_add(1, std::memory_order_relaxed);
+					std::lock_guard<std::mutex> lk(sharedMutex);
+					const std::string gpuAddr = tron::hash20ToTronAddress(r.foundHash);
+					const std::string msg =
+						"CRITICAL: GPU/CPU 独立复核不一致！(device #" + std::to_string(devInfo.index) +
+						", round=" + std::to_string(completedRound) + ", id=" + std::to_string(r.foundId) +
+						", GPU=" + gpuAddr + ", CPU=" + (derivedAddr.empty() ? "<invalid>" : derivedAddr) +
+						")，已中止输出以保护资产安全！";
+					errors.push_back(msg);
+					std::cerr << "\n[ERROR] " << msg << "\n" << std::flush;
+					tron::secureZero(&scalarVal, sizeof(scalarVal));
+					stopFlag.store(true, std::memory_order_relaxed);
+					break;
+				}
+
+				// Verified hit! Check quit-count atomically under lock so exact quitCount is respected.
+				const auto elapsedSec = std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::steady_clock::now() - globalStart).count();
+				std::lock_guard<std::mutex> lk(sharedMutex);
+				if (m_config.quitCount > 0 && totalVerifiedHits.load(std::memory_order_relaxed) >= m_config.quitCount) {
+					tron::secureZero(&scalarVal, sizeof(scalarVal));
+					stopFlag.store(true, std::memory_order_relaxed);
+					break;
+				}
+
+				const uint64_t hitNum = totalVerifiedHits.fetch_add(1, std::memory_order_relaxed) + 1;
+				tron::SearchHitRecord rec;
+				rec.address = derivedAddr;
+				rec.hash20Hex = tron::bytesToHexLower(derivedHash20.data(), 20);
+				rec.offsetHex = m_config.unsafeDirectKeyMode ? "" : scalarVal.toHexLower();
+				rec.basePublicKeyHex = m_config.unsafeDirectKeyMode ? "" : m_config.basePublicKeyHex;
+				rec.ruleIndex = ruleIdx;
+				rec.ruleDesc = (ruleIdx < m_config.mode.rules.size()) ? m_config.mode.rules[ruleIdx].description : "";
+				rec.deviceLabel = metrics.deviceType + "-" + std::to_string(devInfo.index);
+				rec.elapsedSeconds = elapsedSec;
+				rec.cpuVerified = true;
+
+				if (m_config.unsafeDirectKeyMode) {
+					tron::RecoveredKeyRecord krec;
+					krec.address = derivedAddr;
+					krec.offsetHex = "";
+					krec.privateKey.bytes = scalarVal.toBeBytes();
+					krec.verified = true;
+
+					if (!m_config.quiet) {
+						std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec << "s | "
+						          << rec.deviceLabel << " | CPU复核:PASS] Address: " << rec.address
+						          << "  Rule: " << rec.ruleDesc;
+						if (m_config.showPrivateKey) {
+							tron::ScopedSecretString phex(scalarVal.toHexLower());
+							std::cout << "  Private: " << phex.str();
+							phex.wipe();
+						} else {
+							std::cout << "  Private: " << tron::redactSecretForLog(std::string(64, '*'));
+						}
+						std::cout << "\n" << std::flush;
+					}
+					directModeKeys.push_back(std::move(krec));
+				} else {
+					if (!m_config.quiet) {
+						std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec << "s | "
+						          << rec.deviceLabel << " | CPU复核:PASS] Address: " << rec.address
+						          << "  Offset: " << rec.offsetHex
+						          << "  Rule: " << rec.ruleDesc << "\n"
+						          << std::flush;
+					}
+					if (!m_config.outputFile.empty()) {
+						tron::appendPublicSearchResultJsonl(m_config.outputFile, rec);
+					}
+				}
+
+				collectedHits.push_back(std::move(rec));
+				tron::secureZero(&scalarVal, sizeof(scalarVal));
+
+				if (m_config.quitCount > 0 && hitNum >= m_config.quitCount) {
+					stopFlag.store(true, std::memory_order_relaxed);
+					break;
+				}
+			}
+		};
+
+		while (!stopFlag.load(std::memory_order_relaxed)) {
+			if (m_config.durationSeconds > 0.0) {
+				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - loopStart).count();
+				if (elapsed >= m_config.durationSeconds) {
+					break;
+				}
+			}
+
+			// Enqueue async read of previous round's results
+			ocl::EventHandle readEvent;
+			memResult.read(false, readEvent.ptr());
+
+			// Reset GPU hit counter slot 0 BEFORE next round's kernels execute (in-order queue guarantees ordering)
+			memResult.writePartial(&zeroCounter, 0, sizeof(cl_uint), false);
+
+			ocl::EventHandle evInverse;
+			ocl::EventHandle evIterate;
+			enqueueChunked(
+				queue.get(), kernelInverse.get(), size / tuning.inverseSize, worksizeMax,
+				tuning.worksizeLocal, devInfo.index, m_config.quiet, profiling ? evInverse.ptr() : nullptr);
+			enqueueChunked(
+				queue.get(), kernelIterate.get(), size, worksizeMax,
+				tuning.worksizeLocal, devInfo.index, m_config.quiet, profiling ? evIterate.ptr() : nullptr);
+
+			ocl::OpenCLException::throwIfError("clFlush(loop) failed", clFlush(queue.get()));
+
+			// Wait for the read of previous round's results while GPU runs the newly enqueued round
+			cl_event rawRead = readEvent.get();
+			ocl::OpenCLException::throwIfError("clWaitForEvents(read) failed", clWaitForEvents(1, &rawRead));
+
+			++round;
+			if (round >= 2) {
+				// Results from execution #(round - 1) have now completed and been read!
+				deviceCounters[slot].fetch_add(size, std::memory_order_relaxed);
+				++metrics.roundsCompleted;
+				processCompletedRoundHits(round);
+			}
+
+			if (profiling && evInverse && evIterate) {
+				cl_event profEvs[2] = {evInverse.get(), evIterate.get()};
+				if (clWaitForEvents(2, profEvs) == CL_SUCCESS) {
+					inverseMicrosTotal += ocl::getEventDurationMicros(evInverse.get());
+					iterateMicrosTotal += ocl::getEventDurationMicros(evIterate.get());
+					++profiledRounds;
+				}
+			}
+		}
+
+		// Drain queue cleanly so the final enqueued round completes before teardown
+		clFinish(queue.get());
+		if (round >= 1) {
+			deviceCounters[slot].fetch_add(size, std::memory_order_relaxed);
+			++metrics.roundsCompleted;
+			if (!m_config.benchmarkMode && !stopFlag.load(std::memory_order_relaxed)) {
+				memResult.read(true);
+				processCompletedRoundHits(round + 1);
+			}
+		}
+
+		const auto loopEnd = std::chrono::steady_clock::now();
+		metrics.elapsedSeconds = std::chrono::duration<double>(loopEnd - loopStart).count();
+		metrics.totalHashes = deviceCounters[slot].load(std::memory_order_relaxed);
+		if (metrics.elapsedSeconds > 0.0) {
+			metrics.hashesPerSecond = static_cast<double>(metrics.totalHashes) / metrics.elapsedSeconds;
+		}
+		if (profiledRounds > 0) {
+			metrics.avgInverseKernelMs = static_cast<double>(inverseMicrosTotal) / (static_cast<double>(profiledRounds) * 1000.0);
+			metrics.avgIterateKernelMs = static_cast<double>(iterateMicrosTotal) / (static_cast<double>(profiledRounds) * 1000.0);
+		}
+		metrics.tuning = tuning;
+	} catch (const std::exception &e) {
+		std::lock_guard<std::mutex> lk(sharedMutex);
+		errors.push_back("Device #" + std::to_string(devInfo.index) + " (" + devInfo.deviceName + "): " + e.what());
+		stopFlag.store(true, std::memory_order_relaxed);
+		readyCv.notify_all();
+	} catch (...) {
+		std::lock_guard<std::mutex> lk(sharedMutex);
+		errors.push_back("Device #" + std::to_string(devInfo.index) + ": unknown exception");
+		stopFlag.store(true, std::memory_order_relaxed);
+		readyCv.notify_all();
+	}
+
+	// Wipe legacy seed memory unconditionally
+	tron::secureZero(seedLanes.data(), seedLanes.size() * sizeof(uint64_t));
+	legacyPrivateSeed.wipe();
+
+	deviceMetrics[slot] = metrics;
+	finishedWorkers.fetch_add(1, std::memory_order_release);
+}
+
+DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop) {
+	DispatchRunSummary summary;
+	const size_t nDev = m_devices.size();
+	summary.perDevice.resize(nDev);
+
+	std::atomic<bool> internalStop{false};
+	std::atomic<uint64_t> totalVerifiedHits{0};
+	std::atomic<uint64_t> totalVerificationFailures{0};
+	std::atomic<uint64_t> totalDroppedHits{0};
+	std::atomic<size_t> readyWorkers{0};
+	std::atomic<size_t> finishedWorkers{0};
+	std::vector<std::atomic<uint64_t>> deviceCounters(nDev);
+	for (auto &c : deviceCounters) c.store(0, std::memory_order_relaxed);
+
+	std::mutex sharedMutex;
+	std::condition_variable readyCv;
+	std::vector<tron::RecoveredKeyRecord> directModeKeys;
+	const auto globalStart = std::chrono::steady_clock::now();
+
+	if (!m_config.quiet) {
+		std::cout << (m_config.benchmarkMode ? "OpenCL 性能基准测试启动..." : "OpenCL 搜索启动...") << "\n";
+		if (m_config.unsafeDirectKeyMode) {
+			std::cout << "  [兼容模式 --unsafe-direct-key] 已启用 OS CSPRNG + GPU/CPU 独立复核。\n";
+		} else {
+			std::cout << "  [安全模式] 公钥搜索与私钥分离（基础私钥不进入 GPU 内存），基础公钥: "
+			          << m_config.basePublicKeyHex.substr(0, 16) << "..." << m_config.basePublicKeyHex.substr(112) << "\n";
+		}
+		std::cout << "  匹配规则数: " << m_config.mode.ruleCount()
+		          << " (单规则内前缀 AND 后缀；多规则间 OR)"
+		          << " | 前缀预过滤=" << (m_config.mode.enablePrefixTop64Prefilter ? "ON" : "OFF")
+		          << " | 后缀预过滤深度=" << m_config.mode.suffixPrefilterDepth << "\n"
+		          << std::flush;
+	}
+
+	std::vector<std::thread> workers;
+	workers.reserve(nDev);
+	for (size_t i = 0; i < nDev; ++i) {
+		workers.emplace_back([&, i]() {
+			runDeviceWorker(
+				i, m_devices[i], m_tunings[i], internalStop,
+				totalVerifiedHits, totalVerificationFailures, totalDroppedHits,
+				deviceCounters, summary.perDevice, readyWorkers, finishedWorkers, readyCv, sharedMutex,
+				summary.hits, directModeKeys, summary.errors, globalStart);
+		});
+	}
+
+	// Monitor thread in main caller: propagates external Ctrl+C and prints live speed line
+	std::vector<SpeedSample> meters;
+	std::vector<uint64_t> prevCounts(nDev, 0);
+	for (size_t i = 0; i < nDev; ++i) {
+		meters.emplace_back(PROFANITY_SPEEDSAMPLES);
+	}
+
+	auto lastPrint = std::chrono::steady_clock::now();
+	while (true) {
+		if (externalStop != nullptr && externalStop->load(std::memory_order_relaxed)) {
+			internalStop.store(true, std::memory_order_relaxed);
+			readyCv.notify_all();
+		}
+		if (internalStop.load(std::memory_order_relaxed)) {
+			readyCv.notify_all();
+			break;
+		}
+		if (finishedWorkers.load(std::memory_order_acquire) >= nDev) {
+			break;
+		}
+		if (m_config.durationSeconds > 0.0) {
+			const double wallElapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - globalStart).count();
+			if (wallElapsed > m_config.durationSeconds + 600.0) {
+				internalStop.store(true, std::memory_order_relaxed);
+				readyCv.notify_all();
+				break;
+			}
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+		if (finishedWorkers.load(std::memory_order_acquire) >= nDev) {
+			break;
+		}
+
+		const auto now = std::chrono::steady_clock::now();
+		if (!m_config.quiet && std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPrint).count() >= 500) {
+			lastPrint = now;
+			double totalSpeed = 0.0;
+			std::ostringstream line;
+			for (size_t i = 0; i < nDev; ++i) {
+				const uint64_t cur = deviceCounters[i].load(std::memory_order_relaxed);
+				const uint64_t delta = cur - prevCounts[i];
+				prevCounts[i] = cur;
+				if (delta > 0) {
+					meters[i].sample(static_cast<double>(delta));
+				}
+				const double spd = meters[i].getSpeed();
+				totalSpeed += spd;
+				line << " " << ocl::deviceTypeToString(m_devices[i].deviceType) << m_devices[i].index
+				     << ": " << formatSpeed(spd);
+			}
+			std::lock_guard<std::mutex> lk(sharedMutex);
+			std::cerr << "\33[2K\r总速: " << formatSpeed(totalSpeed) << " -" << line.str()
+			          << " | 命中: " << totalVerifiedHits.load(std::memory_order_relaxed) << "\r" << std::flush;
+		}
+	}
+
+	for (auto &t : workers) {
+		if (t.joinable()) {
+			t.join();
+		}
+	}
+
+	if (!m_config.quiet) {
+		std::cerr << "\33[2K\r" << std::flush;
+	}
+
+	const auto globalEnd = std::chrono::steady_clock::now();
+	summary.verifiedHits = totalVerifiedHits.load(std::memory_order_relaxed);
+	summary.verificationFailures = totalVerificationFailures.load(std::memory_order_relaxed);
+	summary.droppedHits = totalDroppedHits.load(std::memory_order_relaxed);
+	summary.elapsedSeconds = std::chrono::duration<double>(globalEnd - globalStart).count();
+
+	uint64_t sumHashes = 0;
+	double sumRate = 0.0;
+	for (const auto &m : summary.perDevice) {
+		sumHashes += m.totalHashes;
+		sumRate += m.hashesPerSecond;
+	}
+	summary.totalHashes = sumHashes;
+	summary.totalHashesPerSecond = sumRate;
+
+	// In explicit legacy direct-key mode, export verified keys ONLY if user explicitly passed --export-key
+	if (m_config.unsafeDirectKeyMode && !m_config.exportKeyFile.empty() && !directModeKeys.empty() &&
+	    summary.verificationFailures == 0) {
+		tron::exportRecoveredKeysExclusive(m_config.exportKeyFile, directModeKeys);
+		if (!m_config.quiet) {
+			std::cout << "已安全导出 " << directModeKeys.size() << " 条已复核私钥至: "
+			          << m_config.exportKeyFile << " (权限 0600，未覆盖已有文件)\n";
+		}
+	}
+
+	return summary;
+}
+
+std::vector<DeviceTuning> Dispatcher::autoTuneDevices(
+	const std::vector<ocl::DeviceInfo> &devices,
+	const Mode &mode,
+	bool useCache,
+	const std::string &cacheDir,
+	double probeSecondsPerConfig,
+	bool quiet) {
+	std::vector<DeviceTuning> bestTunings;
+	bestTunings.reserve(devices.size());
+
+	for (const auto &dev : devices) {
+		const bool isCpuDev = (dev.deviceType & CL_DEVICE_TYPE_CPU) != 0;
+
+		// Candidate (worksizeLocal, inverseSize, inverseMultiple) tailored to device type & memory
+		std::vector<DeviceTuning> candidates;
+		if (isCpuDev) {
+			candidates = {
+				{0, 0, 64, 64},
+				{0, 0, 128, 64},
+				{0, 0, 255, 64},
+				{64, 0, 255, 128},
+			};
+		} else {
+			candidates = {
+				{64, 0, 128, 4096},
+				{64, 0, 255, 4096},
+				{128, 0, 255, 8192},
+				{64, 0, 255, 16384},
+				{128, 0, 255, 16384},
+				{256, 0, 255, 16384},
+			};
+		}
+
+		DeviceTuning best{};
+		best.worksizeLocal = isCpuDev ? 0 : 64;
+		best.inverseSize = 255;
+		best.inverseMultiple = isCpuDev ? 64 : 4096;
+		double bestSpeed = -1.0;
+
+		if (!quiet) {
+			std::cout << "自动调优设备 #" << dev.index << " (" << dev.deviceName << ", CU=" << dev.computeUnits
+			          << ", Mem=" << (dev.globalMemBytes / (1024ULL * 1024ULL)) << " MiB):\n";
+		}
+
+		for (auto cand : candidates) {
+			if (cand.worksizeLocal > dev.maxWorkGroupSize) {
+				continue;
+			}
+			if (!tuningFitsDevice(dev, cand)) {
+				continue;
+			}
+
+			DispatchConfig cfg;
+			cfg.mode = mode;
+			cfg.unsafeDirectKeyMode = false;
+			cfg.basePublicKey = tron::SECP256K1_G;
+			cfg.basePublicKeyHex = tron::SECP256K1_G.toHexUncompressed();
+			cfg.benchmarkMode = true;
+			cfg.enableProfiling = false;
+			cfg.durationSeconds = probeSecondsPerConfig;
+			cfg.useCache = useCache;
+			cfg.cacheDir = cacheDir;
+			cfg.quiet = true;
+
+			try {
+				Dispatcher probe({dev}, {cand}, cfg);
+				const auto res = probe.run();
+				if (res.errors.empty() && !res.perDevice.empty()) {
+					const double spd = res.perDevice[0].hashesPerSecond;
+					if (!quiet) {
+						std::cout << "  测试 work=" << cand.worksizeLocal
+						          << " inverse-size=" << cand.inverseSize
+						          << " inverse-multiple=" << cand.inverseMultiple
+						          << " (batch=" << cand.roundSize() << ") => "
+						          << formatSpeed(spd)
+						          << " (init=" << std::fixed << std::setprecision(2) << res.perDevice[0].initSeconds << "s)\n";
+					}
+					if (spd > bestSpeed) {
+						bestSpeed = spd;
+						best = res.perDevice[0].tuning;
+					}
+				}
+			} catch (const std::exception &e) {
+				if (!quiet) {
+					std::cout << "  跳过不可用组合 work=" << cand.worksizeLocal
+					          << " i=" << cand.inverseSize << " I=" << cand.inverseMultiple
+					          << " (" << e.what() << ")\n";
+				}
+			}
+		}
+
+		if (!quiet) {
+			std::cout << "  => 最优配置: work=" << best.worksizeLocal
+			          << ", inverse-size=" << best.inverseSize
+			          << ", inverse-multiple=" << best.inverseMultiple
+			          << " (实测 " << (bestSpeed > 0.0 ? formatSpeed(bestSpeed) : "fallback") << ")\n";
+		}
+		bestTunings.push_back(best);
+	}
+
+	return bestTunings;
+}
+
+#endif /* TRON_NO_OPENCL */

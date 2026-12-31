@@ -31,5 +31,20 @@
 *.out
 *.app
 
+# Build & IDE directories
 x64/
 .vs/
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+
+# OpenCL kernel caches
+cache-opencl.*
+.tronaddressgen_cache/
+
+# Protect sensitive key files from accidental git commits
+*base_key*.json
+*final_key*.json
+*private_key*.json
+*.privkey
