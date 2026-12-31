@@ -65,6 +65,7 @@
 - **控制台与日志**：默认使用 `redactSecretForLog()` 输出 `<REDACTED:64 chars>`，绝不在常规日志、进度行、异常信息中打印私钥；仅用户显式传递 `--show-private-key` 才在终端展示并附带安全警告。
 - **文件导出**：[`writeSensitiveFileExclusive()`](../../CryptoSecure.cpp) 在 POSIX 上使用 `open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` + `fchmod(fd, 0600)` + `fsync(fd)`，在 Windows 上使用 `CreateFileA(..., CREATE_NEW, shareMode=0)` + `FlushFileBuffers`——**禁止覆盖已有密钥文件、防止符号链接劫持、设置严格属主权限**。
 - **内存清零**：[`secureZero()`](../../CryptoSecure.cpp) 按平台分别调用 Windows `SecureZeroMemory`、Linux glibc `explicit_bzero`、macOS `memset_s` 或 `volatile` 屏障，并由 RAII 类型 `SecretKey32` 与 `ScopedSecretString` 在正常返回与异常展开时自动触发清零。
+- **桌面 GUI 密钥隔离**：[`gui/SearchController.cpp`](../../gui/SearchController.cpp) 在搜索期仅持有公开 `PublicKeyFileData`（`P0` 与基础地址 `A0`）；阶段 1 与阶段 3 私钥操作均在局部作用域内即时落盘/导出后调用 `SecretKey32::wipe()` 清零；结果表格默认隐藏私钥，配置 JSON 保存/加载明确拦截 `private_key_hex`，且绝不通过命令行参数或日志传递基础私钥。
 - **仓库保护**：`.gitignore` 已加入 `*base_key*.json`、`*final_key*.json`、`*private_key*.json`、`*.privkey`，防止敏感测试/生成密钥被误提交。
 
 ---
@@ -73,11 +74,12 @@
 
 - **静态与二进制审计命令**：
   ```bash
-  python3 tests/audit_no_network.py --binary build/TronAddressGen
+  python3 tests/audit_no_network.py --binary build/TronAddressGen --binary build/TronAddressGen-cli
   ```
 - **实测结果**：
-  - 扫描 31 个核心 C++/OpenCL 源码文件：0 处网络头文件引用（`curl`/`socket`/`winsock`/`winhttp`）、0 处网络 API 调用、0 处硬编码 URL、0 处弱 PRNG（`mt19937`/`random_device`/`rand()`），3 个平台 OS CSPRNG 均完整存在。
-  - `ldd build/TronAddressGen` 动态库依赖检查：仅依赖 `libOpenCL`、`libstdc++`、`libm`、`libgcc_s`、`libc`（零 `libcurl`/`libssl`/`libssh` 网络库依赖）。
+  - 扫描 `39` 个核心 C++/OpenCL + Qt 6 GUI 源文件：0 处网络头文件引用（`curl`/`socket`/`winsock`/`winhttp`/`QNetworkAccessManager`/`QTcpSocket` 等）、0 处网络 API 调用、0 处硬编码 URL、0 处弱 PRNG（`mt19937`/`random_device`/`rand()`），3 个平台 OS CSPRNG 均完整存在。
+  - **Linux ELF 依赖检查**（`ldd`）：`TronAddressGen`（Qt 6 GUI）与 `TronAddressGen-cli` 均零 `libQt6Network` / `libcurl` / `libssl` / `libssh` 依赖。
+  - **Windows PE 依赖检查**（GitHub Actions Run `#53057100242` `dumpbin /DEPENDENTS`）：`TronAddressGen.exe` 直接 Qt 依赖仅为 `Qt6Core` / `Qt6Gui` / `Qt6Widgets`，无 `Qt6Network` / `WINHTTP` / `WININET` / `WS2_32`，且 `OpenCL.dll` 位于延迟加载段。
 - **密码学独立交叉验证**：
   - [`tests/test_suite.cpp`](../../tests/test_suite.cpp) 链接 **Bitcoin Core `libsecp256k1`** 验证 69 组私钥派生、压缩公钥解压及 `P0 + offset × G` 与 `secp256k1_ec_pubkey_tweak_add` 逐字节一致。
   - 链接 **OpenSSL 3 `libcrypto`** 验证 12 种输入长度的 SHA-256 逐字节一致。

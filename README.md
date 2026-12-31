@@ -147,9 +147,19 @@ flowchart LR
 
 ```text
 TronAddressGen/
-├── CMakeLists.txt                # 跨平台构建配置（Linux / macOS / Windows，支持纯 CPU 与 CTest）
+├── CMakeLists.txt                # 跨平台构建配置（Qt 6 桌面 GUI + CLI + 纯 CPU + CTest + MSVC OpenCL 延迟加载）
 ├── TronAddressGen.sln            # Visual Studio 2022 解决方案
-├── TronAddressGen.vcxproj(.filters) # Visual Studio 2022 工程配置（C++17 / UTF-8 / bcrypt.lib）
+├── TronAddressGen.vcxproj(.filters) # Visual Studio 2022 工程配置（CLI 引擎，C++17 / UTF-8 / bcrypt.lib）
+├── gui/                          # Qt 6 Widgets 简体中文桌面图形界面
+│   ├── AppVersion.hpp            # 应用版本常量（v2.1.0）
+│   ├── MainWindow.hpp / .cpp     # 现代化主窗口（首页/匹配设置/GPU管理/搜索结果/参数日志/安全中心）
+│   ├── SearchController.hpp/.cpp # 业务控制层（硬件探测、实时校验、后台线程、协作暂停/恢复/停止、仅持公钥）
+│   ├── Dialogs.hpp / .cpp        # 命中复核详情、离线密钥生成与阶段 3 授权离线还原对话框
+│   └── main_gui.cpp              # 桌面入口（高 DPI PerMonitorV2 支持 + --gui-smoke-test）
+├── resources/                    # Windows 多分辨率图标、PerMonitorV2 高 DPI 清单与资源脚本
+├── packaging/windows/            # Inno Setup 6 安装包脚本（TronAddressGen.iss）与便携版中文说明
+├── .github/workflows/
+│   └── windows-release.yml       # Windows x64 自动编译、测试、依赖收集、便携版/安装包构建与洁净环境验收
 ├── profanity.cpp / help.hpp      # CLI 主入口、信号处理、参数校验与工作流分发
 ├── ArgParser.hpp                 # RAII 严格命令行解析器（支持 --flag=value、防负数/垃圾字符/重复参数）
 ├── CryptoSecure.hpp / .cpp       # 跨平台 OS CSPRNG、secureZero、RAII 密钥容器、0600 独占写盘与日志脱敏
@@ -157,10 +167,10 @@ TronAddressGen/
 ├── TronAddress.hpp / .cpp        # 独立 Keccak-256、SHA-256、Base58Check、地址校验与前缀 Top-64 边界
 ├── KeyWorkflow.hpp / .cpp        # 三阶段密钥管理（--keygen / JSONL 公开记录 / --recover 离线还原与导出）
 ├── Mode.hpp / .cpp               # TRON 匹配规则解析、去重、校验与两级预过滤元数据生成
-├── OpenCLUtils.hpp / .cpp        # OpenCL 全句柄 RAII、安全设备枚举、版本兼容队列与 SHA-256 缓存管理
+├── OpenCLUtils.hpp / .cpp        # OpenCL 全句柄 RAII、安全设备枚举、Windows 缺驱动探测与 SHA-256 缓存管理
 ├── CLMemory.hpp                  # RAII OpenCL 缓冲区封装与严格错误码检查
-├── Dispatcher.hpp / .cpp         # 多 GPU OpenCL 调度器、CPU 强制复核、自动调优与事件基准测试
-├── CpuSearcher.hpp / .cpp        # 多线程原生 C++ CPU 搜索后端（256 宽批量求逆）
+├── Dispatcher.hpp / .cpp         # 多 GPU OpenCL 调度器、协作暂停/恢复、CPU 强制复核、自动调优与事件基准测试
+├── CpuSearcher.hpp / .cpp        # 多线程原生 C++ CPU 搜索后端（256 宽批量求逆，支持协作暂停/恢复）
 ├── SelfTest.hpp / .cpp           # 内置 --self-test 密码学、匹配边界与 GPU/CPU 交叉验证自检
 ├── SpeedSample.hpp / .cpp        # 微秒级滑动窗口与累计速率统计（修复零毫秒除零问题）
 ├── kernel_keccak.hpp             # OpenCL Keccak-256 内核（优化 THETA/KHI）
@@ -169,22 +179,29 @@ TronAddressGen/
 ├── precomp.hpp / .cpp / types.hpp # 预计算倍点表与严格内存对齐共享数据结构
 ├── tests/
 │   ├── test_suite.cpp            # 43 项 C++ 单元测试 + libsecp256k1/OpenSSL 3 交叉验证 + OpenCL 植入测试
-│   ├── test_cli_e2e.py           # 31 项 CLI 端到端全流程与安全边界测试
-│   └── audit_no_network.py       # 源码与二进制零联网、零弱随机数、全平台 CSPRNG 审计脚本
-└── docs/optimization/            # 完整工程验收文档（优化总结/安全审计/测试报告/性能基准/迁移指南）
+│   ├── test_gui.cpp              # 8 项 Qt 6 桌面 GUI 自动化测试（双设备/CPU/暂停恢复/脱敏/离线还原/自检）
+│   ├── test_cli_e2e.py           # 31 项 CLI 端到端全流程与安全边界测试（兼容 Linux 与 Windows）
+│   └── audit_no_network.py       # 源码与双产物（GUI + CLI）零联网、零弱随机数、全平台 CSPRNG 审计脚本
+└── docs/optimization/            # 6 份完整工程验收文档（优化总结/安全审计/测试/基准/迁移/Windows GUI 发布）
 ```
 
 ---
 
 ## 多平台编译与部署
 
+> [!NOTE]
+> **GUI 与 CLI 双可执行文件命名规则**：
+> - 当系统已安装 Qt 6（且未关闭 `-DTRON_BUILD_GUI=OFF`）时，CMake 会同时生成桌面入口 **`TronAddressGen`**（Windows 为 `TronAddressGen.exe`）与命令行工具 **`TronAddressGen-cli`**（Windows 为 `TronAddressGen-cli.exe`）。
+> - 当关闭 `-DTRON_BUILD_GUI=OFF`、系统未安装 Qt 6 或使用 Visual Studio `.sln` 编译时，生成单个命令行工具 **`TronAddressGen`**。
+> - 下文命令行示例以 `TronAddressGen-cli` 为例；若为纯 CLI 构建或 VS2022 构建，直接替换为 `TronAddressGen` 即可。
+
 ### 1. Linux（CMake + GCC / Clang）
 
-默认自动探测 OpenCL 开发库；若未安装 OpenCL，CMake 会自动切换为纯 CPU 后端编译：
+默认自动探测 Qt 6 与 OpenCL 开发库；若未安装 OpenCL，CMake 会自动切换为纯 CPU 后端编译：
 
 ```bash
-# Ubuntu / Debian（按需安装 OpenCL 头文件与 ICD；无物理 GPU 时可安装 pocl-opencl-icd 验证 OpenCL）
-sudo apt-get update && sudo apt-get install -y cmake g++ opencl-headers ocl-icd-opencl-dev
+# Ubuntu / Debian（安装 OpenCL 与 Qt 6 桌面依赖；无物理 GPU 时可安装 pocl-opencl-icd 验证 OpenCL）
+sudo apt-get update && sudo apt-get install -y cmake g++ opencl-headers ocl-icd-opencl-dev qt6-base-dev qt6-base-dev-tools
 
 # 可选：安装第三方密码学库以启用测试套件中的独立交叉验证（主程序不依赖这些库）
 # sudo apt-get install -y libsecp256k1-dev libssl-dev
@@ -194,25 +211,33 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-强制编译零 OpenCL 依赖的纯 CPU 版本：
+强制编译仅命令行（无 Qt 依赖）或零 OpenCL 依赖的纯 CPU 版本：
 
 ```bash
-cmake -B build-cpu -DTRON_ENABLE_OPENCL=OFF -DCMAKE_BUILD_TYPE=Release
+# 仅构建命令行版本（不依赖 Qt 6）
+cmake -B build-cli -DTRON_BUILD_GUI=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cli -j
+
+# 仅构建零 OpenCL 依赖的纯 CPU 命令行版本
+cmake -B build-cpu -DTRON_BUILD_GUI=OFF -DTRON_ENABLE_OPENCL=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cpu -j
 ```
 
-### 2. Windows（Visual Studio 2022 或 CMake）
+### 2. Windows（免开发环境下载、CMake + Qt 6 或 Visual Studio 2022）
 
-- **方式 A（Visual Studio 2022，保留原始工作方式）**：
+- **方式 A（普通用户免编译，推荐）**：直接从 GitHub Releases 或 [GitHub Actions 工作流](.github/workflows/windows-release.yml) 下载自动构建的 `TronAddressGen-Windows-x64-Setup.exe` 或 `TronAddressGen-Windows-x64-Portable.zip`。
+- **方式 B（开发者 CMake + Ninja + MSVC + Qt 6，构建完整 GUI + CLI）**：
+  ```powershell
+  # 在 Developer Command Prompt / vcvars64 环境且 Qt 6 已加入 CMAKE_PREFIX_PATH 下执行：
+  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRON_BUILD_GUI=ON
+  cmake --build build
+  ctest --test-dir build --output-on-failure
+  ```
+- **方式 C（Visual Studio 2022，保留原始命令行工程工作方式）**：
   1. 双击打开 `TronAddressGen.sln`；
   2. 将顶部配置切换为 `Release | x64`；
   3. 点击“生成解决方案”（工程已预配置仓库内 `opencl_x64-windows` 头文件/库、C++17、`/utf-8` 与 `bcrypt.lib`）；
-  4. 在命令行中运行 `x64\Release\TronAddressGen.exe --help`（请从终端运行，不要直接双击）。
-- **方式 B（CMake + MSVC）**：
-  ```powershell
-  cmake -B build -A x64
-  cmake --build build --config Release
-  ```
+  4. 在命令行中运行 `x64\Release\TronAddressGen.exe --help`。
 
 ### 3. macOS（CMake + Clang）
 
@@ -222,22 +247,24 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-> macOS 构建会自动链接系统 `Security` Framework（提供 `SecRandomCopyBytes`）与 `OpenCL` Framework；也可加 `-DTRON_ENABLE_OPENCL=OFF` 仅构建纯 CPU 版本。
+> macOS 构建会自动链接系统 `Security` Framework（提供 `SecRandomCopyBytes`）与 `OpenCL` Framework；也可加 `-DTRON_ENABLE_OPENCL=OFF` 或 `-DTRON_BUILD_GUI=OFF` 按需裁剪。
 
 ---
 
 ## 快速上手
 
+> 普通 Windows 桌面用户直接双击 `TronAddressGen.exe` 即可通过中文图形界面完成密钥生成、地址匹配、多卡调度与离线还原。以下为命令行（`TronAddressGen-cli`，纯 CLI 构建下为 `TronAddressGen`）完整示例。
+
 ### 第一步：检测硬件与运行内置自检
 
 ```bash
 # 查看可用 OpenCL 设备（型号/显存/计算单元/驱动/OpenCL 版本）、CPU 核心数与系统 CSPRNG
-./build/TronAddressGen --list-devices
+./build/TronAddressGen-cli --list-devices
 
 # 运行内置密码学、1-10 位后缀边界、CPU 后端与 GPU/CPU 逐比特交叉验证自检
-./build/TronAddressGen --self-test
+./build/TronAddressGen-cli --self-test
 # 无独立 GPU 时可使用 --device-type all 纳入 OpenCL CPU 设备
-./build/TronAddressGen --self-test --device-type all
+./build/TronAddressGen-cli --self-test --device-type all
 ```
 
 ### 第二步：推荐三阶段安全流程（私钥不接触 GPU）
@@ -245,36 +272,36 @@ ctest --test-dir build --output-on-failure
 ```bash
 # 【阶段 1】在可信离线机器生成基础密钥对
 # base_key.json 自动设 0600 权限且拒绝覆盖；终端默认不打印完整私钥
-./build/TronAddressGen --keygen --key-out base_key.json --pub-out base_pub.json
+./build/TronAddressGen-cli --keygen --key-out base_key.json --pub-out base_pub.json
 
 # 【阶段 2】仅将不含私钥的 base_pub.json 拷贝至 GPU 机器搜索
 # 命中结果自动经 CPU 独立复核，并以公开 JSONL 格式记录地址与偏移量
-./build/TronAddressGen --pub-file base_pub.json --suffix 888888 --quit-count 1 --output hits.jsonl
+./build/TronAddressGen-cli --pub-file base_pub.json --suffix 888888 --quit-count 1 --output hits.jsonl
 
 # 【阶段 3】将 hits.jsonl 拷回可信离线机器，还原最终私钥并双路径验证一致性
 # 仅在地址完全一致时才允许通过 --export-key 独占导出私钥文件（0600 权限）
-./build/TronAddressGen --recover --key-file base_key.json --results-file hits.jsonl --export-key final_keys.json
+./build/TronAddressGen-cli --recover --key-file base_key.json --results-file hits.jsonl --export-key final_keys.json
 ```
 
 > 也支持通过标准输入管道传入基础私钥，避免密钥留存在命令历史或进程参数中：
 > ```bash
-> cat base_key.hex | ./build/TronAddressGen --recover --key-stdin --offset <64位偏移HEX> --expected-address <TRON地址> --export-key final.json
+> cat base_key.hex | ./build/TronAddressGen-cli --recover --key-stdin --offset <64位偏移HEX> --expected-address <TRON地址> --export-key final.json
 > ```
 
 ### 第三步：丰富匹配模式与规则文件示例
 
 ```bash
 # 1) 单纯前缀 / 单纯后缀 / 前后缀组合（AND）
-./build/TronAddressGen --pub-file base_pub.json --prefix TAAA --suffix 8888 --quit-count 1
+./build/TronAddressGen-cli --pub-file base_pub.json --prefix TAAA --suffix 8888 --quit-count 1
 
 # 2) 多条自定义组合规则并发搜索（单规则内 AND，多规则间 OR，最多 256 条）
-./build/TronAddressGen --pub-file base_pub.json --rule TA8:888888 --rule TM9:999999 --rule :666666 --quit-count 3 --output hits.jsonl
+./build/TronAddressGen-cli --pub-file base_pub.json --rule TA8:888888 --rule TM9:999999 --rule :666666 --quit-count 3 --output hits.jsonl
 
 # 3) 使用规则文件（支持 34 位地址/模板、PREFIX:SUFFIX、空行、# 和 // 注释、CRLF/LF、自动去重）
-./build/TronAddressGen --pub-file base_pub.json --matching rules.txt --prefix-count 2 --suffix-count 6 --quit-count 5
+./build/TronAddressGen-cli --pub-file base_pub.json --matching rules.txt --prefix-count 2 --suffix-count 6 --quit-count 5
 
 # 4) 严格校验 34 位目标地址的 Base58Check 校验和 / 不区分字母大小写
-./build/TronAddressGen --pub-file base_pub.json --matching TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D --suffix-count 6 --strict-address --case-insensitive --quit-count 1
+./build/TronAddressGen-cli --pub-file base_pub.json --matching TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D --suffix-count 6 --strict-address --case-insensitive --quit-count 1
 ```
 
 规则文件 `rules.txt` 示例：
@@ -290,17 +317,17 @@ TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D
 
 ```bash
 # 跳过第 0 号显卡（多卡主机可重复传入 -s）
-./build/TronAddressGen --pub-file base_pub.json --suffix 888888 -s 0 --quit-count 1
+./build/TronAddressGen-cli --pub-file base_pub.json --suffix 888888 -s 0 --quit-count 1
 
 # 启动前对每张卡实测不同 work / inverse-size / inverse-multiple 组合并自动选优
-./build/TronAddressGen --pub-file base_pub.json --suffix 888888 --auto-tune --output hits.jsonl --quit-count 1
+./build/TronAddressGen-cli --pub-file base_pub.json --suffix 888888 --auto-tune --output hits.jsonl --quit-count 1
 
 # 独立性能基准测试（含初始化耗时与 OpenCL 事件级核函数耗时）及多参数对比扫描
-./build/TronAddressGen --benchmark --suffix 888888 --duration 10
-./build/TronAddressGen --benchmark --bench-sweep --suffix 888888 --duration 5
+./build/TronAddressGen-cli --benchmark --suffix 888888 --duration 10
+./build/TronAddressGen-cli --benchmark --bench-sweep --suffix 888888 --duration 5
 
 # 显式使用多线程原生 CPU 后端（无 GPU 时 --backend auto 也会自动回退至此后端）
-./build/TronAddressGen --backend cpu --threads 4 --pub-file base_pub.json --suffix 8888 --quit-count 1 --output cpu_hits.jsonl
+./build/TronAddressGen-cli --backend cpu --threads 4 --pub-file base_pub.json --suffix 8888 --quit-count 1 --output cpu_hits.jsonl
 ```
 
 ### 第五步：旧版单阶段直接搜索兼容模式（仅限完全可信的离线本机）
@@ -308,7 +335,7 @@ TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D
 为防止误沿用旧版直接把私钥送入 GPU 的高风险流程，未提供 `--public-key` / `--pub-file` 时程序会默认拦截并提示三阶段流程。若确认在完全隔离的可信本地运行，需显式声明 `--unsafe-direct-key`（仍强制使用 OS CSPRNG、CPU 复核与默认脱敏）：
 
 ```bash
-./build/TronAddressGen --unsafe-direct-key --matching TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D --suffix-count 6 --quit-count 1 --export-key direct_keys.json
+./build/TronAddressGen-cli --unsafe-direct-key --matching TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D --suffix-count 6 --quit-count 1 --export-key direct_keys.json
 ```
 
 ---
@@ -379,7 +406,7 @@ TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D
 
 ### 1. 同口径性能实测摘要
 
-测试环境：Linux x86_64（4 核 Intel Xeon @ 2.30GHz，15 GiB RAM，PoCL 5.0 OpenCL 3.0，GCC 13.3.0 `-O3`；云端验证容器无物理离散 GPU，物理 NVIDIA/AMD GPU 可使用 `--benchmark --bench-sweep` 直接实测）。详细对比见 [性能基准报告](docs/optimization/benchmark_report.md)。
+测试环境：Linux x86_64（4 核 Intel Xeon @ 2.30GHz，15 GiB RAM，PoCL 5.0 OpenCL 3.0，GCC 13.3.0 `-O3`；云端验证容器与 GitHub Actions 托管节点均无物理离散 GPU，物理 NVIDIA/AMD GPU 可使用 `--benchmark --bench-sweep` 直接实测）。详细对比见 [性能基准报告](docs/optimization/benchmark_report.md)。
 
 | 对比项目 | 原始基线（3 内核） | 改版优化后（2 融合内核） | 实际变化 |
 | --- | ---: | ---: | ---: |
@@ -391,35 +418,41 @@ TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D
 | 二进制缓存热启动 vs 冷启动初始化耗时 | `5.160 s`（冷编译） | **`2.722 s`**（命中缓存） | **`-47.25%`** |
 | 原生 C++ 4 核 CPU 后端（新增能力） | 不支持 | **`1.313 MH/s`**（后缀）/ **`1.927 MH/s`**（前缀） | 4 核并行效率 `99.5%` |
 
-### 2. 自动化测试与安全审计
+### 2. 自动化测试、Windows 洁净部署与安全审计
 
 ```bash
 # 1) 内置密码学与 GPU/CPU 交叉自检（29/29 通过）
-./build/TronAddressGen --self-test --device-type all
+./build/TronAddressGen-cli --self-test --device-type all
 
 # 2) C++ 单元测试 + Bitcoin Core libsecp256k1 / OpenSSL 3 独立交叉验证 + 双设备 OpenCL（43/43 通过）
-./build/tron_tests
+POCL_DEVICES="cpu cpu" ./build/tron_tests
 
-# 3) 源码与二进制零联网、零弱随机数、全平台 CSPRNG 安全审计（PASS）
-python3 tests/audit_no_network.py --binary build/TronAddressGen
+# 3) Qt 6 Widgets 桌面 GUI 自动化测试（双设备/CPU/暂停恢复/脱敏/离线还原/异步自检，8/8 通过）
+QT_QPA_PLATFORM=offscreen POCL_DEVICES="cpu cpu" ./build/tron_gui_tests -v2
 
-# 4) 端到端 CLI 工作流、文件权限、拒绝覆盖、SIGINT 与异常参数测试（31/31 通过）
-python3 tests/test_cli_e2e.py --binary build/TronAddressGen
+# 4) 源码与双产物（GUI + CLI）零联网、零弱随机数、全平台 CSPRNG 安全审计（PASS）
+python3 tests/audit_no_network.py --binary build/TronAddressGen --binary build/TronAddressGen-cli
+
+# 5) 端到端 CLI 工作流、文件权限、拒绝覆盖、SIGINT 与异常参数测试（31/31 通过）
+python3 tests/test_cli_e2e.py --binary build/TronAddressGen-cli
 ```
 
-完整测试矩阵（含 GCC 13、Clang 18 与纯 CPU `-DTRON_ENABLE_OPENCL=OFF` 零警告构建结果）见 [测试报告](docs/optimization/test_report.md)。
+> [!NOTE]
+> **Windows x64 真实洁净环境验证已完成（物理离散 GPU 仍待实机补充）**：通过 GitHub Actions 工作流 `.github/workflows/windows-release.yml`（实测 Run [`#53057100242`](https://github.com/alnawei/Tronnn/actions/runs/53057100242)），已完成 MSVC x64 + Qt 6.7.3 Release 构建、全量测试、`/DELAYLOAD:OpenCL.dll` 校验、零 `Qt6Network` 审计，以及在**无 Qt、精简 `PATH` 的全新 Windows Runner** 上对便携版 ZIP 解压直跑和 `Setup.exe` 静默安装/启动/卸载的完整验证。因云端托管环境无物理 NVIDIA/AMD 独立显卡，物理 GPU 实机满载测试仍待在独立显卡宿主机上补充。
+
+完整测试矩阵见 [测试报告](docs/optimization/test_report.md) 与 [Windows GUI 与免开发环境发布验收报告](docs/optimization/gui_release_report.md)。
 
 ---
 
 ## 工程验收文档
 
-本次工程重构与安全加固的全部过程、审计结论与迁移说明均已归档至 `docs/optimization/`：
+本次工程重构、安全加固与 Windows 桌面版交付的全部过程、审计结论与迁移说明均已归档至 `docs/optimization/`：
 
 - [优化总结 (`optimization_summary.md`)](docs/optimization/optimization_summary.md) — 架构演进对比、全部修改/新增文件说明与参考项目源码级甄别
-- [安全审计报告 (`security_audit.md`)](docs/optimization/security_audit.md) — 原有安全漏洞清单、CSPRNG 与公私钥分离设计、零联网验证与残余风险说明
-- [测试报告 (`test_report.md`)](docs/optimization/test_report.md) — 全量 104 项自动化测试清单、多编译器验证结果与测试环境限制说明
+- [安全审计报告 (`security_audit.md`)](docs/optimization/security_audit.md) — 原有安全漏洞清单、CSPRNG 与公私钥分离设计、GUI 安全隔离、零联网验证与残余风险说明
+- [测试报告 (`test_report.md`)](docs/optimization/test_report.md) — Linux 全量 112 项与 Windows x64 实测验证清单、多编译器验证结果与环境限制说明
 - [性能基准报告 (`benchmark_report.md`)](docs/optimization/benchmark_report.md) — 原始基线 vs 优化版实测数据、参数扫描、多设备负载均衡与物理 GPU 复现命令
-- [迁移与使用指南 (`migration_and_usage.md`)](docs/optimization/migration_and_usage.md) — 三阶段密钥完整操作手册、新旧参数兼容对照与多平台编译部署说明
+- [迁移与使用指南 (`migration_and_usage.md`)](docs/optimization/migration_and_usage.md) — 桌面 GUI 与 CLI 三阶段密钥完整操作手册、新旧参数兼容对照与多平台编译部署说明
 - [Windows GUI 与免开发环境发布验收报告 (`gui_release_report.md`)](docs/optimization/gui_release_report.md) — Qt 6 桌面分层架构、界面功能、依赖打包、GitHub Actions 流程与洁净环境验收结果
 
 ---

@@ -136,19 +136,35 @@ TMVQGm1qAQYrLXuHK2HC
 
 ---
 
-## 5. 编译、自检与部署方式
+## 5. Windows 桌面版（GUI）免开发环境使用
+
+自 `v2.1.0` 起，普通 Windows 用户**不再需要安装** Visual Studio 2022、CMake、Qt SDK、C++ 编译器或 OpenCL SDK：
+
+1. 从 GitHub Releases 或 `.github/workflows/windows-release.yml` 构建产物下载：
+   - **安装版（推荐）**：`TronAddressGen-Windows-x64-Setup.exe`（自动检测并安装微软官方 `vc_redist.x64.exe`、创建桌面快捷方式与卸载器）；
+   - **绿色便携版**：`TronAddressGen-Windows-x64-Portable.zip`（解压后直接双击 `TronAddressGen.exe`）。
+2. 在桌面界面的 **安全中心** 生成或加载 `base_pub.json`（基础私钥 `k0` 立即独占写盘并清零，搜索期间 GUI 仅持公开 `P0`）。
+3. 在 **地址匹配设置** 配置前缀/后缀/组合规则，在 **GPU 设备管理** 勾选可用显卡（缺少显卡驱动或 OpenCL 时会明确告警，绝不伪装 GPU 工作），通过顶栏 **开始 / 暂停 / 恢复 / 停止** 安全控制任务。
+4. 命中结果在 **搜索结果** 表格中默认隐藏私钥；需要导出最终私钥时，点击 **离线还原与安全导出** 并在离线环境指定 `base_key.json` 与全新导出路径。
+
+---
+
+## 6. 多平台源码编译、自检与部署方式
+
+> **提示**：启用 Qt 6 GUI 构建时（默认 `-DTRON_BUILD_GUI=ON` 且系统已安装 Qt 6），桌面入口为 `TronAddressGen`，命令行工具为 `TronAddressGen-cli`；关闭 `-DTRON_BUILD_GUI=OFF` 或使用 VS2022 `.sln` 编译时，生成单个命令行工具 `TronAddressGen`。
 
 ### Linux (GCC 13 / Clang 18)
 ```bash
-sudo apt-get install -y cmake g++ opencl-headers ocl-icd-opencl-dev
+sudo apt-get install -y cmake g++ opencl-headers ocl-icd-opencl-dev qt6-base-dev qt6-base-dev-tools
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/TronAddressGen --self-test
+ctest --test-dir build --output-on-failure
+./build/TronAddressGen-cli --self-test
 ```
 
-### 纯 CPU 无 OpenCL 环境编译
+### 纯 CLI / 纯 CPU 无 OpenCL 环境编译
 ```bash
-cmake -B build-cpu -DTRON_ENABLE_OPENCL=OFF -DCMAKE_BUILD_TYPE=Release
+cmake -B build-cpu -DTRON_BUILD_GUI=OFF -DTRON_ENABLE_OPENCL=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cpu -j
 ./build-cpu/TronAddressGen --self-test
 ```
@@ -157,9 +173,10 @@ cmake --build build-cpu -j
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/TronAddressGen --self-test
+ctest --test-dir build --output-on-failure
 ```
 
-### Windows (Visual Studio 2022 / CMake)
-- 打开 `TronAddressGen.sln` 选择 `Release | x64` 生成，或执行 `cmake -B build -A x64 && cmake --build build --config Release`。
-- 无需额外安装 OpenSSL 或 libcurl；随机源直接调用 Windows 系统 `bcrypt.lib` (`BCryptGenRandom`)。
+### Windows (CMake + Qt 6 或 Visual Studio 2022)
+- **完整 GUI + CLI 构建**：在 MSVC x64 开发者命令提示符下确保 Qt 6 位于 `CMAKE_PREFIX_PATH`，运行 `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRON_BUILD_GUI=ON && cmake --build build`。
+- **仅 CLI 引擎（Visual Studio 2022）**：打开 `TronAddressGen.sln` 选择 `Release | x64` 生成即可。
+- 无需额外安装 OpenSSL 或 libcurl；随机源直接调用 Windows 系统 `bcrypt.lib` (`BCryptGenRandom`)，且 `OpenCL.dll` 默认采用 `/DELAYLOAD:OpenCL.dll` 延迟加载，缺驱动环境下程序仍可安全启动并提示。

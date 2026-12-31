@@ -11,6 +11,8 @@
 | 编译器（多编译器验证） | `g++ 13.3.0`（主构建与纯 CPU 构建）、`clang++ 18.1.3`（交叉编译器构建） |
 | 构建系统 | CMake `3.28.3` + CTest |
 | OpenCL 运行时 | PoCL `5.0+debian` (OpenCL 3.0, LLVM 16.0.6)，单设备与 `POCL_DEVICES="cpu cpu"` 双设备 |
+| GUI 框架 | Linux Qt `6.4.2` Widgets (`offscreen`)；Windows CI Qt `6.7.3` Widgets (`msvc2019_64`) |
+| Windows x64 CI 环境 | GitHub Actions `windows-latest` (MSVC `14.52.37025`, Windows SDK `10.0.26100.0`, Ninja, Inno Setup 6) |
 | 第三方独立交叉验证库 | Bitcoin Core `libsecp256k1` (`0.2.0-2`)、OpenSSL `libcrypto` (`3.0.13`) |
 | 资产安全声明 | 所有测试均使用公开测试向量（如 `k = 1`、`k = n - 1`）或运行期临时生成的无资产随机测试密钥，并在测试结束后自动清理；未在任何测试中使用或提交真实资产私钥 |
 
@@ -18,24 +20,28 @@
 
 ## 2. 测试汇总总览
 
-### 2.1 主构建（GCC 13.3.0 + OpenCL 3.0）核心测试套件
+### 2.1 Linux 主构建（GCC 13.3.0 + Qt 6.4.2 + OpenCL 3.0）核心与 GUI 测试套件
 
 | 序号 | 测试套件 | 执行命令 | 总数 | 通过 | 失败 | 跳过 | 结论 |
 | :---: | --- | --- | ---: | ---: | ---: | ---: | :---: |
-| 1 | 内置密码学与前后端交叉自检 | `./build/TronAddressGen --self-test --device-type all` | 29 | 29 | 0 | 0 | **PASS** |
+| 1 | 内置密码学与前后端交叉自检 | `./build/TronAddressGen-cli --self-test --device-type all` | 29 | 29 | 0 | 0 | **PASS** |
 | 2 | C++ 单元测试 + `libsecp256k1`/OpenSSL + 双设备 OpenCL | `POCL_DEVICES="cpu cpu" ./build/tron_tests` | 43 | 43 | 0 | 0 | **PASS** |
-| 3 | 无联网 / 弱 PRNG / 动态库安全审计 | `python3 tests/audit_no_network.py --binary build/TronAddressGen` | 1 | 1 | 0 | 0 | **PASS** |
-| 4 | CLI 端到端全流程测试（三阶段/多卡/CPU/信号/安全） | `python3 tests/test_cli_e2e.py --binary build/TronAddressGen` | 31 | 31 | 0 | 0 | **PASS** |
-| — | **主构建独立测试用例合计** | — | **104** | **104** | **0** | **0** | **100% PASS** |
-| 5 | CTest 集成回归 | `ctest --test-dir build --output-on-failure` | 2 | 2 | 0 | 0 | **PASS** (`2.71s`) |
+| 3 | Qt 6 Widgets 桌面 GUI 自动化套件（双设备/暂停恢复/离线还原/自检） | `QT_QPA_PLATFORM=offscreen POCL_DEVICES="cpu cpu" ./build/tron_gui_tests -v2` | 8 | 8 | 0 | 0 | **PASS** |
+| 4 | 桌面 GUI 端到端冒烟验证 | `QT_QPA_PLATFORM=offscreen ./build/TronAddressGen --gui-smoke-test` | 1 | 1 | 0 | 0 | **PASS** |
+| 5 | 无联网 / 弱 PRNG / 动态库安全审计（GUI + CLI 双产物） | `python3 tests/audit_no_network.py --binary build/TronAddressGen --binary build/TronAddressGen-cli` | 1 | 1 | 0 | 0 | **PASS** |
+| 6 | CLI 端到端全流程测试（三阶段/多卡/CPU/信号/安全） | `python3 tests/test_cli_e2e.py --binary build/TronAddressGen-cli` | 31 | 31 | 0 | 0 | **PASS** |
+| — | **Linux 主构建独立测试用例合计** | — | **113** | **113** | **0** | **0** | **100% PASS** |
+| 7 | CTest 集成回归（含 GUI + 核心 + CLI 自检） | `ctest --test-dir build --output-on-failure` | 3 | 3 | 0 | 0 | **PASS** |
 
-### 2.2 多编译器与无 OpenCL 条件构建验证
+### 2.2 多编译器、纯 CLI/纯 CPU 与真实 Windows x64 CI 验证
 
-| 序号 | 构建变体 | 编译警告数 | 执行命令 | 总数 | 通过 | 失败 | 跳过 | 跳过原因 |
+| 序号 | 构建变体 / 环境 | 编译警告数 | 执行命令 / CI 作业 | 总数 | 通过 | 失败 | 跳过 | 跳过原因 |
 | :---: | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
-| 6 | Clang 18.1.3 + OpenCL 3.0 | 0 | `POCL_DEVICES="cpu cpu" /tmp/tron_clang_verify/tron_tests` | 43 | 43 | 0 | 0 | 无 |
-| 7a | GCC 13.3.0 纯 CPU 构建 (`-DTRON_ENABLE_OPENCL=OFF`) | 0 | `/tmp/tron_cpu_verify/tron_tests` | 37 | 36 | 0 | 1 | 显式关闭 OpenCL，预期跳过 OpenCL 区块 |
-| 7b | GCC 13.3.0 纯 CPU 构建 (`-DTRON_ENABLE_OPENCL=OFF`) | 0 | `/tmp/tron_cpu_verify/TronAddressGen --self-test` | 28 | 27 | 0 | 1 | 显式关闭 OpenCL，预期跳过 OpenCL 交叉验证 |
+| 8 | Clang 18.1.3 + OpenCL 3.0 | 0 | `POCL_DEVICES="cpu cpu" /tmp/tron_clang_verify/tron_tests` | 43 | 43 | 0 | 0 | 无 |
+| 9a | GCC 13.3.0 纯 CPU 构建 (`-DTRON_ENABLE_OPENCL=OFF`) | 0 | `/tmp/tron_cpu_verify/tron_tests` | 37 | 36 | 0 | 1 | 显式关闭 OpenCL，预期跳过 OpenCL 区块 |
+| 9b | GCC 13.3.0 纯 CPU 构建 (`-DTRON_ENABLE_OPENCL=OFF`) | 0 | `/tmp/tron_cpu_verify/TronAddressGen --self-test` | 28 | 27 | 0 | 1 | 显式关闭 OpenCL，预期跳过 OpenCL 交叉验证 |
+| 10 | GCC 13.3.0 纯 CLI 构建 (`-DTRON_BUILD_GUI=OFF`) | 0 | `ctest --test-dir /tmp/tron_cli_only_verify --output-on-failure` | 2 | 2 | 0 | 0 | 无 |
+| 11 | **Windows x64 MSVC 14.52 + Qt 6.7.3 (GitHub Actions `#53057100242`)** | 0 错误 | `tron_tests.exe` + `TronAddressGen-cli.exe --self-test` + `tron_gui_tests.exe` + `audit_no_network.py` + `test_cli_e2e.py` + 洁净 Windows 便携版/安装版冒烟与卸载 | 92+ | 89+ | 0 | 3 | Windows Runner 无物理 GPU 且无外部 `libsecp256k1`（详见 [`gui_release_report.md`](gui_release_report.md)） |
 
 ---
 
@@ -130,13 +136,19 @@
 
 ### 3.3 静态安全、零联网与动态库依赖审计（`tests/audit_no_network.py`，PASS）
 
-- 扫描 `31` 个核心 C++/OpenCL 源文件：
-  - **0** 处网络库/Socket/HTTP 引用（无 `curl`/`libcurl`/`WinHTTP`/`WinINet`/`sys/socket.h` 等）。
+- 扫描 `39` 个核心 C++/OpenCL 与 Qt 6 GUI 源文件：
+  - **0** 处网络库/Socket/HTTP/QtNetwork 引用（无 `curl`/`libcurl`/`WinHTTP`/`WinINet`/`sys/socket.h`/`QNetworkAccessManager`/`QTcpSocket` 等）。
   - **0** 处不安全伪随机数引擎（无 `mt19937`/`mt19937_64`/`rand()`/`srand()`/`std::random_device`）。
   - 确认 3 平台系统 CSPRNG 全部实现到位：`BCryptGenRandom=OK`、`getrandom=OK`、`SecRandomCopyBytes=OK`。
-- 检查编译产物 `build/TronAddressGen` 的 `ldd` 动态库依赖：仅依赖 `libOpenCL.so`、`libstdc++`、`libm`、`libc`、`libgcc_s`，**无任何网络库（`libcurl`/`libssl`/`libssh` 等）链接**。
+- 检查编译产物依赖：
+  - Linux (`ldd`)：`build/TronAddressGen`（Qt 6 GUI）与 `build/TronAddressGen-cli` 均零 `libQt6Network` / `libcurl` / `libssl` / `libssh` 链接。
+  - Windows (`dumpbin /DEPENDENTS`，GitHub Actions Run `#53057100242`)：`TronAddressGen.exe` 与 `TronAddressGen-cli.exe` 均零网络 DLL 依赖，且 `OpenCL.dll` 位于延迟加载段。
 
-### 3.4 CLI 端到端自动化测试（`tests/test_cli_e2e.py`，31/31 通过）
+### 3.4 Qt 6 Widgets 桌面 GUI 自动化测试（`tests/test_gui.cpp`，8/8 通过）
+
+- 覆盖：硬件/OpenCL 探测、实时地址规则校验与主网可达性拦截、阶段 1 离线密钥生成与搜索期 `k0` 隔离、配置 JSON 保存/加载拒绝 `private_key_hex`、CPU 搜索与协作暂停/恢复/优雅停止、双设备 OpenCL (`POCL_DEVICES="cpu cpu"`) 搜索与释放、阶段 3 离线还原与导出权限校验、异步内置自检。详见 [`gui_release_report.md`](gui_release_report.md)。
+
+### 3.5 CLI 端到端自动化测试（`tests/test_cli_e2e.py`，Linux 31/31、Windows 27/27 通过）
 
 | 序号 | 端到端场景 | 结果 |
 | :---: | --- | :---: |
@@ -153,6 +165,7 @@
 
 | 项目 | 当前状态 | 说明 |
 | --- | --- | --- |
-| 物理离散 GPU（NVIDIA CUDA OpenCL / AMD ROCm OpenCL）实机运行 | 本云端容器无物理 GPU，未能实机运行 | OpenCL 内核已通过 PoCL 5.0 严格 OpenCL 3.0（LLVM/Clang 前端）零警告编译与双设备并发/10 位植入匹配验证；物理显卡验证命令见 [`benchmark_report.md`](benchmark_report.md) |
-| Windows MSVC (Visual Studio 2022) 与 macOS Clang 实机编译 | 本验证环境为 Linux x86_64，未能实机编译运行 | 已同步更新 `TronAddressGen.vcxproj` / `TronAddressGen.vcxproj.filters`（包含 `bcrypt.lib` 与全部新源文件）和 `CMakeLists.txt`（macOS `Security` + `OpenCL` Framework），并在 `CryptoSecure.cpp` 中完成 `BCryptGenRandom`、`SecRandomCopyBytes` 与 Windows `_O_EXCL` + ACL 限制代码审查；建议在 Windows/macOS 目标机执行 `ctest` 复验 |
-| 长期（数小时/数天）物理 GPU 稳定性拷机 | 未在本短时任务中运行 | 已通过 RAII 句柄封装、双设备并发启停压测与 `SIGINT` 优雅退出验证无句柄泄漏，但长时间满载热稳定性需在真实 GPU 宿主机上实测确认 |
+| 物理离散 GPU（NVIDIA CUDA OpenCL / AMD ROCm OpenCL）实机运行 | 云端验证容器与 GitHub Actions `windows-latest` 节点均无物理 GPU，**尚未完成实机测试** | OpenCL 内核已通过 PoCL 5.0 严格 OpenCL 3.0（LLVM/Clang 前端）零警告编译与双设备并发/10 位植入匹配验证；物理显卡验证命令见 [`benchmark_report.md`](benchmark_report.md) |
+| Windows x64 MSVC + Qt 6 实机编译、打包与洁净部署 | **已完成验证**（GitHub Actions Run `#53057100242`） | 已在真实 Windows Server x64（MSVC 14.52 + Qt 6.7.3）完成构建、全部测试、`/DELAYLOAD:OpenCL.dll` 校验，以及无 Qt 洁净 Windows 便携版解压直跑与 `Setup.exe` 安装/卸载验证（详见 [`gui_release_report.md`](gui_release_report.md)） |
+| macOS Clang 实机编译 | 当前未在 macOS 宿主机运行 | `CMakeLists.txt` 已配置 macOS `Security`（`SecRandomCopyBytes`）与 `OpenCL` Framework 链接，建议在 macOS 目标机执行 `ctest` 复验 |
+| 长期（数小时/数天）物理 GPU 稳定性拷机 | 未在本短时任务中运行 | 已通过 RAII 句柄封装、双设备并发启停压测、协作暂停/恢复与 `SIGINT` 优雅退出验证无句柄泄漏，但长时间满载热稳定性需在真实 GPU 宿主机上实测确认 |

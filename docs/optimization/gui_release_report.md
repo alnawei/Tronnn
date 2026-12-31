@@ -95,7 +95,7 @@ flowchart TB
 
 通过 GitHub Actions 工作流 `.github/workflows/windows-release.yml` 在真实 Windows Server x64 托管环境中执行验证：
 
-- **验证 Run**：[`#53057100242`](https://github.com/alnawei/Tronnn/actions/runs/53057100242)（分支 `feat/windows-gui-desktop`，提交 `43fee6a`）
+- **验证 Run**：[`#53057100242`](https://github.com/alnawei/Tronnn/actions/runs/53057100242)（源自 `feat/windows-gui-desktop` 提交 `43fee6a`，已合并至 `main` 主线）
 - **构建环境**：Windows x64 (`windows-latest`)，MSVC `14.52.37025` (Visual Studio 18)，Windows SDK `10.0.26100.0`，Qt `6.7.3` (`msvc2019_64`)，Ninja，Inno Setup 6，微软官方 `vc_redist.x64.exe` (`14.44.35211.0`)
 
 #### A. 构建与自动化测试作业（`Build Windows x64 GUI+CLI, Test & Package`，耗时 `2m36s`，PASS）

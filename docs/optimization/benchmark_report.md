@@ -113,21 +113,21 @@
 
 ## 7. 在物理单 GPU / 多 GPU 主机上的复现命令
 
-用户在配备 NVIDIA / AMD 物理显卡的 Windows / Linux 主机上，可直接执行以下命令获得对应显卡的实测数据：
+用户在配备 NVIDIA / AMD 物理显卡的 Windows / Linux 主机上，可直接执行以下命令获得对应显卡的实测数据（启用 Qt 6 GUI 构建或官方发布包中的命令行入口为 `TronAddressGen-cli`，纯 CLI 构建下为 `TronAddressGen`）：
 
 ```bash
 # 1. 检测可用 GPU 型号、显存、计算单元、OpenCL 版本与主机 CPU
-./TronAddressGen --list-devices
+./TronAddressGen-cli --list-devices
 
 # 2. 单卡基准测试（多卡主机可通过重复 -s <index> 跳过其他显卡，仅压测单卡）
-./TronAddressGen --benchmark --backend opencl --suffix 888888 --duration 10
+./TronAddressGen-cli --benchmark --backend opencl --suffix 888888 --duration 10
 
 # 3. 单卡参数扫描对比（输出不同 work / inverse-size / inverse-multiple 组合的实测 MH/s 与内核耗时）
-./TronAddressGen --benchmark --bench-sweep --backend opencl --suffix 888888 --duration 5
+./TronAddressGen-cli --benchmark --bench-sweep --backend opencl --suffix 888888 --duration 5
 
 # 4. 多卡并发基准测试（默认同时压测全部物理 GPU 并展示单卡与总吞吐）
-./TronAddressGen --benchmark --backend opencl --suffix 888888 --duration 10
+./TronAddressGen-cli --benchmark --backend opencl --suffix 888888 --duration 10
 
 # 5. 搜索时启用自动硬件参数寻优（基于每张卡的实测吞吐独立选择最优参数）
-./TronAddressGen --pub-file base_pub.json --suffix 888888 --auto-tune --output hits.jsonl --quit-count 1
+./TronAddressGen-cli --pub-file base_pub.json --suffix 888888 --auto-tune --output hits.jsonl --quit-count 1
 ```
