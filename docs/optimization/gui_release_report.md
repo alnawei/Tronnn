@@ -91,9 +91,50 @@ flowchart TB
 | 无联网与动态库依赖审计（同时检查 GUI 与 CLI 产物） | `python3 tests/audit_no_network.py --binary build/TronAddressGen --binary build/TronAddressGen-cli` | **PASS**（39 个源码文件，0 网络库，无 `libQt6Network`） |
 | 纯 CLI 构建回归 (`-DTRON_BUILD_GUI=OFF`) | `cmake -B /tmp/tron_cli_only_verify -DTRON_BUILD_GUI=OFF && ctest` | **PASS (2/2)** |
 
-### 4.2 全新 Windows x64 环境与物理 GPU 实机验收状态
+### 4.2 全新 Windows x64 环境自动化构建、打包与洁净部署实测结果（已完成）
 
-| 验收项目 | 当前状态 | 真实说明 |
+通过 GitHub Actions 工作流 `.github/workflows/windows-release.yml` 在真实 Windows Server x64 托管环境中执行验证：
+
+- **验证 Run**：[`#53057100242`](https://github.com/alnawei/Tronnn/actions/runs/53057100242)（分支 `feat/windows-gui-desktop`，提交 `43fee6a`）
+- **构建环境**：Windows x64 (`windows-latest`)，MSVC `14.52.37025` (Visual Studio 18)，Windows SDK `10.0.26100.0`，Qt `6.7.3` (`msvc2019_64`)，Ninja，Inno Setup 6，微软官方 `vc_redist.x64.exe` (`14.44.35211.0`)
+
+#### A. 构建与自动化测试作业（`Build Windows x64 GUI+CLI, Test & Package`，耗时 `2m36s`，PASS）
+
+| 验证步骤 | 实测结果 | 关键证据 |
 | --- | :---: | --- |
-| 全新 Windows x64 免开发环境启动（便携版解压运行 + 安装版安装/启动/卸载） | **待触发 GitHub Actions `windows-release.yml` 实测** | 当前本地容器为 Linux x86_64，需将分支推送至 GitHub 触发 `.github/workflows/windows-release.yml`，在微软托管的全新 `windows-latest` 节点完成实际 MSVC 编译、打包与无开发环境洁净验证，实测通过后再回填具体 Run URL 与产物校验和 |
-| **物理离散 GPU（NVIDIA / AMD）实机测试** | **未完成（测试环境无真实物理 GPU）** | 当前云端 Linux 验证容器与 GitHub Actions `windows-latest` 标准托管节点**均未配备物理离散 GPU**。Linux 侧仅通过 PoCL 5.0 CPU OpenCL 3.0 验证了单/双 OpenCL 设备的编译、缓存、10 位前后缀植入匹配、暂停/恢复与资源释放；**真实物理显卡驱动下的实机性能、多卡满载与长时间稳定性必须在具备 NVIDIA/AMD GPU 的 Windows 物理机上补充验收，本文不以模拟结果冒充物理 GPU 实测** |
+| Release x64 编译（`TronAddressGen.exe` GUI + `TronAddressGen-cli.exe` + 测试） | **PASS** | MSVC x64 全量编链成功，嵌入图标与 `PerMonitorV2` 清单 |
+| `tron_tests.exe` C++ 核心与密码学测试 | **PASS** | `通过=33, 失败=0, 跳过=2`（Windows Runner 无物理 GPU/无外部 `libsecp256k1`） |
+| `TronAddressGen-cli.exe --self-test --device-type all` | **PASS** | `通过=27, 失败=0, 跳过=1`（CSPRNG = `Windows BCryptGenRandom`，无物理 GPU 跳过 OpenCL 核交叉项） |
+| `tron_gui_tests.exe` Qt 6 GUI 自动化套件 | **PASS** | 在真实 Windows 图形子系统执行 4.3 秒，退出码 `0` |
+| `tests/audit_no_network.py` 源码 + 双产物 PE 依赖审计 | **PASS** | 扫描 39 个核心+GUI 源码文件；GUI 与 CLI 双产物 0 网络库依赖 |
+| `tests/test_cli_e2e.py` Windows 端到端 CLI 测试 | **PASS** | `通过=27, 失败=0`（覆盖 `--keygen`、三阶段搜索、`--recover`、拒绝覆盖、地址不匹配拦截、参数校验） |
+| `windeployqt --release --no-compiler-runtime` + 清理 `*Network*.dll` | **PASS** | 直接依赖仅为 `Qt6Core` / `Qt6Gui` / `Qt6Widgets`，未复制开发机 VC++ DLL，未分发 `Qt6Network.dll` |
+| `dumpbin /DEPENDENTS` PE 延迟加载合规校验 | **PASS** | `TronAddressGen.exe` 与 `TronAddressGen-cli.exe` 均确认 `OpenCL.dll` 位于 `delay load dependencies` |
+
+#### B. 生成的 Windows x64 发布包与校验和
+
+| 发布产物 | 大小 | SHA-256 校验和 | 说明 |
+| --- | ---: | --- | --- |
+| `TronAddressGen-Windows-x64-Portable.zip` | `47,133,900` 字节 (`44.95 MiB`) | `9e39c524649183288565518f1afaabf2d4ffb1e572b8a38cbbb46c35bee72756` | 解压即用，含 GUI、CLI、Qt 6 DLL/插件、微软官方 `vc_redist.x64.exe`、使用说明与文档 |
+| `TronAddressGen-Windows-x64-Setup.exe` | `38,899,818` 字节 (`37.10 MiB`) | `721b01bf73231925a694aa0c852e1aabf1b23b2dcc3ee7c8c2bc7610f8760669` | Inno Setup 6 安装包，内置微软官方 `vc_redist.x64.exe` 自动检测安装、快捷方式与卸载器 |
+
+#### C. 全新洁净 Windows 部署验收作业（`Verify Portable & Installer on Clean Windows`，耗时 `18s`，PASS）
+
+在**独立的新 Windows Runner** 上运行（未安装 Qt 开发环境，且执行前将 `PATH` 强制剥离为仅剩 `C:\Windows\System32;C:\Windows`）：
+
+| 洁净环境验收项 | 实测结果 | 实测输出摘要 |
+| --- | :---: | --- |
+| 便携版 ZIP 解压后免开发环境启动 `TronAddressGen.exe` | **PASS** | `[GUI-SMOKE PASS] Window, hardware probe (CPU=4, GPU=0, CSPRNG=Windows BCryptGenRandom (BCRYPT_USE_SYSTEM_PREFERRED_RNG), OpenCL=OpenCL 运行时存在，但未检测到可用平台), search+pause+resume+stop (2 hits), and offline recovery verified.` |
+| 便携版 `TronAddressGen-cli.exe --self-test` | **PASS** | `自检完成: 通过=27, 失败=0, 跳过=1` |
+| 安装版 `Setup.exe /VERYSILENT` 静默安装 + 精简 `PATH` 下启动 GUI | **PASS** | 成功安装至 `C:\CleanTest\Installed` 并通过 `TronAddressGen.exe --gui-smoke-test`（退出码 `0`） |
+| 安装版 `unins000.exe /VERYSILENT` 静默卸载 | **PASS** | 退出码 `0`，确认 `TronAddressGen.exe` 已彻底移除 |
+
+### 4.3 物理离散 GPU 实机测试未完成声明（诚实披露）
+
+> **重要说明：物理 GPU 实机测试尚未完成，绝不以模拟结果冒充！**
+>
+> 当前本地验证容器（Ubuntu 24.04）与 GitHub Actions `windows-latest` 标准托管节点**均未配备真实物理离散 GPU（NVIDIA / AMD 显卡）**。
+> - 在 Linux 侧，我们已通过 PoCL 5.0 OpenCL 3.0（单设备与 `POCL_DEVICES="cpu cpu"` 双设备）验证了 OpenCL 内核编译、二进制缓存命中与损坏回退、10 位前后缀精确植入匹配、协作暂停/恢复与多设备 RAII 释放；
+> - 在全新 Windows 侧，我们已验证 `/DELAYLOAD:OpenCL.dll` 探测逻辑能够准确识别缺失可用 OpenCL 平台而不崩溃、不伪装 GPU 工作，并在无 GPU 环境下完整跑通 GUI 启动、Windows `BCryptGenRandom`、CPU 搜索、暂停/恢复、停止与离线还原；
+> - **真实 NVIDIA / AMD 物理显卡驱动下的实机 GPU 检测、单卡/多卡满载算力、长时间稳定性与显卡温度/显存占用仍需在配备物理独立显卡的 Windows 10/11 主机上下载上述发布包补充实测**。
+
