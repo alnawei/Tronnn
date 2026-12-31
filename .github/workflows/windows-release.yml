@@ -51,7 +51,6 @@ jobs:
         run: |
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
             -DTRON_ENABLE_OPENCL=ON `
             -DTRON_BUILD_GUI=ON `
             -DTRON_BUILD_TESTS=ON
@@ -64,11 +63,10 @@ jobs:
 
       - name: Run C++ unit tests, CLI self-test, GUI tests, E2E & zero-network audit
         run: |
-          $env:PATH = "$env:Qt6_DIR\bin;$env:PATH"
           $report = "artifacts\windows_test_report.txt"
           "=== Windows x64 Automated Verification Report ===" | Out-File -FilePath $report -Encoding utf8
           "Runner OS: $([System.Environment]::OSVersion.VersionString)" | Out-File -Append -FilePath $report -Encoding utf8
-          "Qt6 Dir  : $env:Qt6_DIR" | Out-File -Append -FilePath $report -Encoding utf8
+          "Qt6 Bin  : $((Get-Command windeployqt.exe).Source)" | Out-File -Append -FilePath $report -Encoding utf8
 
           Write-Host ">>> 1. C++ Unit & Crypto Tests (tron_tests.exe)"
           & .\build\tron_tests.exe 2>&1 | Tee-Object -Append -FilePath $report
@@ -104,7 +102,7 @@ jobs:
           Copy-Item -Recurse "docs" "$portable\docs"
 
           # Deploy Qt6 DLLs and platform/style plugins only (--no-compiler-runtime avoids copying raw MSVC DLLs)
-          & "$env:Qt6_DIR\bin\windeployqt.exe" --release --no-compiler-runtime --no-opengl-sw --no-system-d3d-compiler "$portable\TronAddressGen.exe"
+          windeployqt.exe --release --no-compiler-runtime --no-opengl-sw --no-system-d3d-compiler "$portable\TronAddressGen.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Ensure zero Qt6Network DLL is shipped
