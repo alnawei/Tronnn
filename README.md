@@ -1,9 +1,16 @@
 # TronAddressGen
 
+![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)
+![OpenCL](https://img.shields.io/badge/OpenCL-1.2%20%7C%202.0%20%7C%203.0-green.svg)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)
+![Network](https://img.shields.io/badge/Network-100%25%20Offline-brightgreen.svg)
+![Tests](https://img.shields.io/badge/Tests-104%2F104%20Passed-success.svg)
+
 **安全、高性能、可独立验证的 TRON（波场）靓号地址生成器**（C++17 · OpenCL GPU · 多线程 CPU）。
 
 本项目在原始 `profanity` / `TronAddressGen` 架构基础上完成了面向生产与资产安全标准的全面工程重构与安全加固：**采用操作系统级密码学安全随机数（OS CSPRNG）与三阶段公私钥分离搜索架构**（基础私钥不进入 GPU 显存），实现 GPU 命中结果的**主机 CPU 强制独立复核**，修复 10 位后缀漏检、Base58 栈越界与 256 位偏移进位缺陷，引入 secp256k1 快速模归约、融合 OpenCL 内核与数学无损前后缀预过滤，并补齐了多线程原生 CPU 后端、跨平台 CMake/VS2022 构建与全量自动化测试体系。
 
+> [!IMPORTANT]
 > **离线与零联网声明**：本程序强制完全本地离线运行，不包含任何网络请求、遥测或私钥上传逻辑，旧版 `--post` 参数已永久禁用，源码与编译产物均通过零网络库依赖自动化审计。
 
 ---
@@ -58,19 +65,23 @@
 
 借鉴 `1inch/1miner` 的公私钥分离思想，并针对 TRON 与多设备偏移量分区完成完整工程实现：
 
-```text
-┌───────────────────────────┐        仅拷贝公开文件 base_pub.json        ┌───────────────────────────────────┐
-│   阶段 1：可信离线环境     │ ───────────────────────────────────────> │     阶段 2：GPU / CPU 搜索节点     │
-│  --keygen (OS CSPRNG)     │                                          │  仅加载 P0，基础私钥永不进 GPU     │
-│  生成 k0 (0600) 与 P0=k0*G │                                          │  计算 P = P0 + s*G (设备槽位互斥)  │
-└─────────────┬─────────────┘                                          │  每条命中经主机 CPU 独立复核     │
-              │                                                        └─────────────────┬─────────────────┘
-              │ base_key.json 留在本地                                                    │ 仅带回公开结果 hits.jsonl
-              ▼                                                                          ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│                                        阶段 3：可信离线环境 (--recover)                                   │
-│  计算 k = (k0 + s) mod n ──> 拒绝 k == 0 ──> 双路径验证 k*G == P0 + s*G 且地址完全一致 ──> 显式 --export-key │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    S1["`阶段 1：可信离线环境
+    --keygen (OS CSPRNG)
+    生成 k0 (0600) 与 P0 = k0 × G`"]
+    S2["`阶段 2：GPU / CPU 搜索节点
+    仅加载 base_pub.json (P0)
+    计算 P = P0 + s × G
+    命中强制主机 CPU 独立复核`"]
+    S3["`阶段 3：可信离线环境
+    --recover
+    计算 k = (k0 + s) mod n
+    双路径验证并显式 --export-key`"]
+
+    S1 -- "仅拷贝公开文件 base_pub.json" --> S2
+    S1 -. "base_key.json 始终留在离线本地" .-> S3
+    S2 -- "仅带回公开结果 hits.jsonl" --> S3
 ```
 
 关键安全设计：
@@ -394,10 +405,12 @@ python3 tests/test_cli_e2e.py --binary build/TronAddressGen
 ## 安全使用须知与致谢
 
 ### 安全须知
-1. **转入资产前务必二次离线校验**：使用任何生成的靓号地址接收资产前，请务必在可信离线环境或独立波场钱包中确认私钥能精确派生出对应 TRON 地址，并先用极小额资产测试收发。
-2. **启用 TRON 多签（Multi-Sig）**：高价值或长期使用的靓号账户建议在链上配置多重签名权限，降低单点私钥泄露风险。
-3. **离线妥善保管密钥文件**：切勿将 `base_key.json`、`final_keys.json` 上传至云盘、聊天工具或提交至 Git 仓库（`.gitignore` 已默认屏蔽常见密钥文件与构建产物）。
-4. **公用/租用算力务必使用三阶段分离模式**：在云 GPU 或他人算力设备上只拷贝 `base_pub.json`，严禁在不可信主机运行 `--keygen`、`--recover` 或 `--unsafe-direct-key`。
+
+> [!CAUTION]
+> 1. **转入资产前务必二次离线校验**：使用任何生成的靓号地址接收资产前，请务必在可信离线环境或独立波场钱包中确认私钥能精确派生出对应 TRON 地址，并先用极小额资产测试收发。
+> 2. **启用 TRON 多签（Multi-Sig）**：高价值或长期使用的靓号账户建议在链上配置多重签名权限，降低单点私钥泄露风险。
+> 3. **离线妥善保管密钥文件**：切勿将 `base_key.json`、`final_keys.json` 上传至云盘、聊天工具或提交至 Git 仓库（`.gitignore` 已默认屏蔽常见密钥文件与构建产物）。
+> 4. **公用/租用算力务必使用三阶段分离模式**：在云 GPU 或他人算力设备上只拷贝 `base_pub.json`，严禁在不可信主机运行 `--keygen`、`--recover` 或 `--unsafe-direct-key`。
 
 ### 参考与致谢
 - 原始项目演进自 `profanity` 与 `TronAddressGen`；
