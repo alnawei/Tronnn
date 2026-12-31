@@ -192,29 +192,40 @@ jobs:
 
       - name: Verify Portable ZIP launches GUI & CLI with stripped minimal Windows PATH
         run: |
+          $zipFile = (Get-ChildItem -Path "clean_pkg" -Recurse -Filter "TronAddressGen-Windows-x64-Portable.zip" | Select-Object -First 1).FullName
+          if (-not $zipFile) { throw "Portable ZIP not found under clean_pkg!" }
           New-Item -ItemType Directory -Force -Path "C:\CleanTest\Portable" | Out-Null
-          Expand-Archive -Path "clean_pkg\TronAddressGen-Windows-x64-Portable.zip" -DestinationPath "C:\CleanTest\Portable" -Force
+          Expand-Archive -Path $zipFile -DestinationPath "C:\CleanTest\Portable" -Force
+
+          $reportPath = (Join-Path (Get-Location) "clean_windows_verification.txt")
+          "=== Clean Windows Verification (PATH=C:\Windows\System32;C:\Windows) ===" | Out-File -FilePath $reportPath -Encoding utf8
 
           # Strip PATH to bare Windows System32 only (no Qt, no MSVC, no CMake, no OpenCL SDK on PATH!)
           $oldPath = $env:PATH
           $env:PATH = "C:\Windows\System32;C:\Windows"
           try {
             Write-Host ">>> Launching Portable GUI smoke test (TronAddressGen.exe --gui-smoke-test)"
-            & "C:\CleanTest\Portable\TronAddressGen.exe" --gui-smoke-test 2>&1 | Tee-Object -FilePath "clean_windows_verification.txt"
-            if ($LASTEXITCODE -ne 0) { throw "Portable GUI smoke test failed with exit code $LASTEXITCODE" }
+            $guiProc = Start-Process -FilePath "C:\CleanTest\Portable\TronAddressGen.exe" `
+              -ArgumentList "--gui-smoke-test", "--smoke-log", $reportPath -Wait -PassThru
+            if ($guiProc.ExitCode -ne 0) { throw "Portable GUI smoke test failed with exit code $($guiProc.ExitCode)" }
 
             Write-Host ">>> Launching Portable CLI self-test (TronAddressGen-cli.exe --self-test)"
-            & "C:\CleanTest\Portable\TronAddressGen-cli.exe" --self-test 2>&1 | Tee-Object -Append -FilePath "clean_windows_verification.txt"
+            & "C:\CleanTest\Portable\TronAddressGen-cli.exe" --self-test 2>&1 | Tee-Object -Append -FilePath $reportPath
             if ($LASTEXITCODE -ne 0) { throw "Portable CLI self-test failed with exit code $LASTEXITCODE" }
           } finally {
             $env:PATH = $oldPath
           }
+          Get-Content $reportPath
 
       - name: Verify Setup.exe silent install, clean GUI launch, and clean uninstall
         run: |
+          $setupFile = (Get-ChildItem -Path "clean_pkg" -Recurse -Filter "TronAddressGen-Windows-x64-Setup.exe" | Select-Object -First 1).FullName
+          if (-not $setupFile) { throw "Setup EXE not found under clean_pkg!" }
+          $reportPath = (Join-Path (Get-Location) "clean_windows_verification.txt")
           $installDir = "C:\CleanTest\Installed"
+
           Write-Host ">>> Running TronAddressGen-Windows-x64-Setup.exe silently"
-          $p = Start-Process -FilePath (Resolve-Path "clean_pkg\TronAddressGen-Windows-x64-Setup.exe") `
+          $p = Start-Process -FilePath $setupFile `
             -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer failed with exit code $($p.ExitCode)" }
           if (-not (Test-Path "$installDir\TronAddressGen.exe")) { throw "Installed TronAddressGen.exe not found!" }
@@ -223,8 +234,9 @@ jobs:
           $env:PATH = "C:\Windows\System32;C:\Windows"
           try {
             Write-Host ">>> Launching Installed GUI smoke test"
-            & "$installDir\TronAddressGen.exe" --gui-smoke-test 2>&1 | Tee-Object -Append -FilePath "clean_windows_verification.txt"
-            if ($LASTEXITCODE -ne 0) { throw "Installed GUI smoke test failed with exit code $LASTEXITCODE" }
+            $guiProc = Start-Process -FilePath "$installDir\TronAddressGen.exe" `
+              -ArgumentList "--gui-smoke-test", "--smoke-log", $reportPath -Wait -PassThru
+            if ($guiProc.ExitCode -ne 0) { throw "Installed GUI smoke test failed with exit code $($guiProc.ExitCode)" }
           } finally {
             $env:PATH = $oldPath
           }
@@ -236,7 +248,8 @@ jobs:
           if ($u.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($u.ExitCode)" }
           Start-Sleep -Seconds 2
           if (Test-Path "$installDir\TronAddressGen.exe") { throw "TronAddressGen.exe still exists after uninstall!" }
-          "=== Clean Windows Portable + Install + Uninstall Verification: PASS ===" | Tee-Object -Append -FilePath "clean_windows_verification.txt"
+          "=== Clean Windows Portable + Install + Uninstall Verification: PASS ===" | Tee-Object -Append -FilePath $reportPath
+          Get-Content $reportPath
 
       - name: Upload Clean Windows Verification Report
         uses: actions/upload-artifact@v4
@@ -261,6 +274,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            release_assets/TronAddressGen-Windows-x64-Portable.zip
-            release_assets/TronAddressGen-Windows-x64-Setup.exe
-            release_assets/SHA256SUMS.txt
+            release_assets/dist/TronAddressGen-Windows-x64-Portable.zip
+            release_assets/dist/TronAddressGen-Windows-x64-Setup.exe
+            release_assets/dist/SHA256SUMS.txt

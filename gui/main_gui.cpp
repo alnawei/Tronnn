@@ -23,21 +23,32 @@
 
 namespace {
 
-int runGuiSmokeTest(QApplication &app) {
+int runGuiSmokeTest(QApplication &app, const QString &logFilePath) {
+	auto logLine = [&](const QString &msg, bool isErr = false) {
+		std::fprintf(isErr ? stderr : stdout, "%s\n", msg.toUtf8().constData());
+		if (!logFilePath.isEmpty()) {
+			QFile f(logFilePath);
+			if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+				f.write(msg.toUtf8());
+				f.write("\n");
+			}
+		}
+	};
+
 	MainWindow win;
 	win.show();
 	app.processEvents();
 
 	auto *ctrl = win.controller();
 	if (!ctrl) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] SearchController is null\n");
+		logLine("[GUI-SMOKE FAIL] SearchController is null", true);
 		return 1;
 	}
 
 	// 1. Verify hardware & OpenCL runtime probe succeeded without crash
 	const auto hw = ctrl->hardwareOverview();
 	if (hw.cpuCores < 1 || hw.csprngBackend.isEmpty()) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] Hardware/CSPRNG probe failed\n");
+		logLine("[GUI-SMOKE FAIL] Hardware/CSPRNG probe failed", true);
 		return 1;
 	}
 
@@ -50,14 +61,14 @@ int runGuiSmokeTest(QApplication &app) {
 	// 3. Stage 1 offline keygen in temp dir (verifies OS CSPRNG + 0600/ACL + P0 load)
 	QTemporaryDir tmpDir;
 	if (!tmpDir.isValid()) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] Failed to create temporary directory\n");
+		logLine("[GUI-SMOKE FAIL] Failed to create temporary directory", true);
 		return 1;
 	}
 	const QString keyPath = QDir(tmpDir.path()).filePath("smoke_base_key.json");
 	const QString pubPath = QDir(tmpDir.path()).filePath("smoke_base_pub.json");
 	QString err;
 	if (!ctrl->generateBaseKeypair(keyPath, pubPath, err) || !ctrl->hasPublicKey()) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] generateBaseKeypair failed: %s\n", err.toUtf8().constData());
+		logLine("[GUI-SMOKE FAIL] generateBaseKeypair failed: " + err, true);
 		return 1;
 	}
 
@@ -88,7 +99,7 @@ int runGuiSmokeTest(QApplication &app) {
 	});
 
 	if (!ctrl->startSearch(rules, settings, err)) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] startSearch failed: %s\n", err.toUtf8().constData());
+		logLine("[GUI-SMOKE FAIL] startSearch failed: " + err, true);
 		return 1;
 	}
 
@@ -110,8 +121,8 @@ int runGuiSmokeTest(QApplication &app) {
 	app.processEvents();
 
 	if (!finished || hadErr || capturedHits.size() < 2 || win.resultRowCount() < 2) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] Search failed: finished=%d hadErr=%d hits=%d rows=%d\n",
-			finished ? 1 : 0, hadErr ? 1 : 0, static_cast<int>(capturedHits.size()), win.resultRowCount());
+		logLine(QString("[GUI-SMOKE FAIL] Search failed: finished=%1 hadErr=%2 hits=%3 rows=%4")
+			.arg(finished ? 1 : 0).arg(hadErr ? 1 : 0).arg(capturedHits.size()).arg(win.resultRowCount()), true);
 		return 1;
 	}
 
@@ -119,18 +130,18 @@ int runGuiSmokeTest(QApplication &app) {
 	const QString exportPath = QDir(tmpDir.path()).filePath("smoke_recovered_keys.json");
 	QString recSummary;
 	if (!ctrl->recoverAndExportKeys(keyPath, QByteArray(), capturedHits, exportPath, recSummary, err)) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] recoverAndExportKeys failed: %s\n", err.toUtf8().constData());
+		logLine("[GUI-SMOKE FAIL] recoverAndExportKeys failed: " + err, true);
 		return 1;
 	}
 	if (!QFile::exists(exportPath)) {
-		std::fprintf(stderr, "[GUI-SMOKE FAIL] Exported key file missing\n");
+		logLine("[GUI-SMOKE FAIL] Exported key file missing", true);
 		return 1;
 	}
 
 	win.close();
 	app.processEvents();
-	std::fprintf(stdout, "[GUI-SMOKE PASS] Window, hardware probe (CPU=%d, GPU=%d, OpenCL=%s), search+pause+resume+stop (%d hits), and offline recovery verified.\n",
-		hw.cpuCores, hw.gpuCount, hw.openclStatusText.toUtf8().constData(), static_cast<int>(capturedHits.size()));
+	logLine(QString("[GUI-SMOKE PASS] Window, hardware probe (CPU=%1, GPU=%2, CSPRNG=%3, OpenCL=%4), search+pause+resume+stop (%5 hits), and offline recovery verified.")
+		.arg(hw.cpuCores).arg(hw.gpuCount).arg(hw.csprngBackend, hw.openclStatusText).arg(capturedHits.size()));
 	return 0;
 }
 
@@ -138,9 +149,12 @@ int runGuiSmokeTest(QApplication &app) {
 
 int main(int argc, char *argv[]) {
 	bool smokeTest = false;
+	QString smokeLogPath;
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], "--gui-smoke-test") == 0) {
 			smokeTest = true;
+		} else if (std::strcmp(argv[i], "--smoke-log") == 0 && i + 1 < argc) {
+			smokeLogPath = QString::fromUtf8(argv[++i]);
 		}
 	}
 
@@ -169,7 +183,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	if (smokeTest) {
-		return runGuiSmokeTest(app);
+		return runGuiSmokeTest(app, smokeLogPath);
 	}
 
 	MainWindow window;
