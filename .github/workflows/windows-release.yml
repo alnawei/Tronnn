@@ -47,9 +47,10 @@ jobs:
           Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "dist\vc_redist.x64.exe"
           Get-Item "dist\vc_redist.x64.exe" | Format-List Name, Length
 
-      - name: Configure CMake (Release x64, Qt 6 GUI + CLI + Tests)
+      - name: Configure CMake (Release x64 via Ninja + MSVC, Qt 6 GUI + CLI + Tests)
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
             -DTRON_ENABLE_OPENCL=ON `
             -DTRON_BUILD_GUI=ON `
@@ -58,7 +59,7 @@ jobs:
       - name: Build Release x64
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-          cmake --build build --config Release --parallel 2>&1 | Tee-Object -FilePath "artifacts\windows_build.log"
+          cmake --build build --parallel 2>&1 | Tee-Object -FilePath "artifacts\windows_build.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run C++ unit tests, CLI self-test, GUI tests, E2E & zero-network audit
@@ -70,23 +71,23 @@ jobs:
           "Qt6 Dir  : $env:Qt6_DIR" | Out-File -Append -FilePath $report -Encoding utf8
 
           Write-Host ">>> 1. C++ Unit & Crypto Tests (tron_tests.exe)"
-          & .\build\Release\tron_tests.exe 2>&1 | Tee-Object -Append -FilePath $report
+          & .\build\tron_tests.exe 2>&1 | Tee-Object -Append -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host ">>> 2. CLI Built-in Self-Test (TronAddressGen-cli.exe --self-test)"
-          & .\build\Release\TronAddressGen-cli.exe --self-test --device-type all 2>&1 | Tee-Object -Append -FilePath $report
+          & .\build\TronAddressGen-cli.exe --self-test --device-type all 2>&1 | Tee-Object -Append -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host ">>> 3. Qt 6 GUI Automated Tests (tron_gui_tests.exe)"
-          & .\build\Release\tron_gui_tests.exe -v2 2>&1 | Tee-Object -Append -FilePath $report
+          & .\build\tron_gui_tests.exe -v2 2>&1 | Tee-Object -Append -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host ">>> 4. Zero-Network & Weak-PRNG Static + Binary Dependency Audit"
-          python tests\audit_no_network.py --binary build\Release\TronAddressGen.exe --binary build\Release\TronAddressGen-cli.exe 2>&1 | Tee-Object -Append -FilePath $report
+          python tests\audit_no_network.py --binary build\TronAddressGen.exe --binary build\TronAddressGen-cli.exe 2>&1 | Tee-Object -Append -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host ">>> 5. CLI End-to-End Workflow Tests"
-          python tests\test_cli_e2e.py --binary build\Release\TronAddressGen-cli.exe 2>&1 | Tee-Object -Append -FilePath $report
+          python tests\test_cli_e2e.py --binary build\TronAddressGen-cli.exe 2>&1 | Tee-Object -Append -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect Qt 6 runtime via windeployqt (compliant, no raw dev VC++ DLLs)
@@ -95,8 +96,8 @@ jobs:
           if (Test-Path $portable) { Remove-Item -Recurse -Force $portable }
           New-Item -ItemType Directory -Force -Path $portable | Out-Null
 
-          Copy-Item "build\Release\TronAddressGen.exe" "$portable\TronAddressGen.exe"
-          Copy-Item "build\Release\TronAddressGen-cli.exe" "$portable\TronAddressGen-cli.exe"
+          Copy-Item "build\TronAddressGen.exe" "$portable\TronAddressGen.exe"
+          Copy-Item "build\TronAddressGen-cli.exe" "$portable\TronAddressGen-cli.exe"
           Copy-Item "README.md" "$portable\README.md"
           Copy-Item "packaging\windows\PORTABLE_README.txt" "$portable\使用说明.txt"
           Copy-Item "dist\vc_redist.x64.exe" "$portable\vc_redist.x64.exe"
