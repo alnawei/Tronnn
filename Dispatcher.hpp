@@ -32,6 +32,37 @@ struct DeviceTuning {
 	size_t roundSize() const noexcept { return inverseSize * inverseMultiple; }
 };
 
+enum class DeviceRunState {
+	Idle = 0,
+	Initializing = 1,
+	Running = 2,
+	Paused = 3,
+	Stopped = 4,
+	Error = 5
+};
+
+struct DeviceLiveStatus {
+	size_t deviceIndex = 0;
+	std::string deviceName;
+	std::string deviceType;
+	DeviceRunState state = DeviceRunState::Idle;
+	double hashesPerSecond = 0.0;
+	uint64_t totalHashes = 0;
+	double initSeconds = 0.0;
+	bool usedCache = false;
+};
+
+struct LiveStatsSnapshot {
+	bool paused = false;
+	double totalHashesPerSecond = 0.0;
+	uint64_t totalHashes = 0;
+	double activeElapsedSeconds = 0.0;
+	uint64_t verifiedHits = 0;
+	uint64_t verificationFailures = 0;
+	uint64_t droppedHits = 0;
+	std::vector<DeviceLiveStatus> perDevice;
+};
+
 struct DispatchConfig {
 	Mode mode;
 
@@ -60,6 +91,11 @@ struct DispatchConfig {
 
 	// Optional deterministic test seed override (used ONLY by built-in self-test with generator G, never in production!)
 	std::optional<std::array<uint64_t, 4>> selfTestSeedOverride;
+
+	// Optional live telemetry & hit callbacks for GUI / controller layer (all public data only, NEVER private keys)
+	std::function<void(const LiveStatsSnapshot &)> onStats;
+	std::function<void(const tron::SearchHitRecord &)> onVerifiedHit;
+	std::function<void(const std::string &level, const std::string &message)> onLog;
 };
 
 struct DeviceBenchmarkMetrics {
@@ -100,8 +136,8 @@ public:
 	Dispatcher &operator=(const Dispatcher &) = delete;
 
 	// Executes the search or benchmark across all configured OpenCL devices (one dedicated worker thread per device).
-	// Pass an external atomic stop flag (e.g. from SIGINT/SIGTERM handler) for graceful shutdown.
-	DispatchRunSummary run(std::atomic<bool> *externalStop = nullptr);
+	// Pass external atomic stop/pause flags for cooperative pause/resume and graceful shutdown with full RAII cleanup.
+	DispatchRunSummary run(std::atomic<bool> *externalStop = nullptr, std::atomic<bool> *externalPause = nullptr);
 
 	// Auto-tunes (worksizeLocal, inverseSize, inverseMultiple) by measuring actual H/s on each device.
 	static std::vector<DeviceTuning> autoTuneDevices(
@@ -124,10 +160,12 @@ private:
 		const ocl::DeviceInfo &devInfo,
 		const DeviceTuning &tuning,
 		std::atomic<bool> &stopFlag,
+		std::atomic<bool> *externalPause,
 		std::atomic<uint64_t> &totalVerifiedHits,
 		std::atomic<uint64_t> &totalVerificationFailures,
 		std::atomic<uint64_t> &totalDroppedHits,
 		std::vector<std::atomic<uint64_t>> &deviceCounters,
+		std::vector<std::atomic<int>> &deviceStates,
 		std::vector<DeviceBenchmarkMetrics> &deviceMetrics,
 		std::atomic<size_t> &readyWorkers,
 		std::atomic<size_t> &finishedWorkers,

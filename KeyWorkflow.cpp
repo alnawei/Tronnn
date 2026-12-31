@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -248,12 +250,29 @@ bool readPrivateKeyFromStdin(SecretKey32 &outKey, std::string *errorOut) {
 	return true;
 }
 
+std::string currentLocalTimestamp() {
+	const auto now = std::chrono::system_clock::now();
+	const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+	std::tm localTm{};
+#if defined(_WIN32)
+	localtime_s(&localTm, &tt);
+#else
+	localtime_r(&tt, &localTm);
+#endif
+	char buf[32] = {0};
+	if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &localTm) == 0) {
+		return "";
+	}
+	return std::string(buf);
+}
+
 void appendPublicSearchResultJsonl(const std::string &path, const SearchHitRecord &rec) {
 	if (path.empty()) return;
 	std::ofstream out(path, std::ios::binary | std::ios::app);
 	if (!out.is_open()) {
 		throw std::runtime_error("Failed to open search result output file: " + path);
 	}
+	const std::string ts = rec.hitTimestamp.empty() ? currentLocalTimestamp() : rec.hitTimestamp;
 	out << "{\"version\":1"
 	    << ",\"address\":\"" << jsonEscape(rec.address) << "\""
 	    << ",\"hash20\":\"" << jsonEscape(rec.hash20Hex) << "\""
@@ -263,6 +282,7 @@ void appendPublicSearchResultJsonl(const std::string &path, const SearchHitRecor
 	    << ",\"rule\":\"" << jsonEscape(rec.ruleDesc) << "\""
 	    << ",\"device\":\"" << jsonEscape(rec.deviceLabel) << "\""
 	    << ",\"elapsed_s\":" << rec.elapsedSeconds
+	    << ",\"timestamp\":\"" << jsonEscape(ts) << "\""
 	    << ",\"cpu_verified\":" << (rec.cpuVerified ? "true" : "false")
 	    << "}\n";
 	out.flush();
@@ -298,6 +318,7 @@ std::vector<SearchHitRecord> loadSearchResultsJsonl(const std::string &path) {
 			if (auto h20 = extractJsonStringField(t, "hash20")) rec.hash20Hex = *h20;
 			if (auto rule = extractJsonStringField(t, "rule")) rec.ruleDesc = *rule;
 			if (auto dev = extractJsonStringField(t, "device")) rec.deviceLabel = *dev;
+			if (auto ts = extractJsonStringField(t, "timestamp")) rec.hitTimestamp = *ts;
 			if (auto ridx = extractJsonUintField(t, "rule_index")) rec.ruleIndex = static_cast<uint32_t>(*ridx);
 			if (auto secs = extractJsonUintField(t, "elapsed_s")) rec.elapsedSeconds = static_cast<int64_t>(*secs);
 			rec.cpuVerified = (t.find("\"cpu_verified\":true") != std::string::npos);
@@ -316,6 +337,157 @@ std::vector<SearchHitRecord> loadSearchResultsJsonl(const std::string &path) {
 		records.push_back(std::move(rec));
 	}
 	return records;
+}
+
+bool generateBaseKeypairToFiles(
+	const std::string &keyOutPath,
+	const std::string &pubOutPath,
+	PublicKeyFileData *outPublicData,
+	std::string *errorOut) {
+	try {
+		if (keyOutPath.empty() || pubOutPath.empty()) {
+			if (errorOut) *errorOut = "必须同时指定基础私钥输出路径和基础公钥输出路径。";
+			return false;
+		}
+		SecretKey32 baseKey = generatePrivateKey();
+		const auto pubOpt = derivePublicKey(baseKey);
+		if (!pubOpt) {
+			if (errorOut) *errorOut = "无法从 CSPRNG 私钥派生 secp256k1 公钥。";
+			return false;
+		}
+		const std::string pubHex = pubOpt->toHexUncompressed();
+		const std::string baseAddr = publicKeyToTronAddress(*pubOpt);
+		const auto valRes = validateTronAddress(baseAddr);
+		if (!valRes.formatValid || !valRes.checksumValid) {
+			if (errorOut) *errorOut = "生成的基础 TRON 地址自检失败。";
+			return false;
+		}
+
+		{
+			ScopedSecretString privHex(bytesToHexLower(baseKey.bytes.data(), baseKey.bytes.size()));
+			ScopedSecretString keyJson;
+			keyJson.str() =
+				"{\n"
+				"  \"version\": 1,\n"
+				"  \"key_type\": \"tron_base_private_key\",\n"
+				"  \"warning\": \"KEEP OFFLINE AND PRIVATE. NEVER TRANSFER TO GPU WORKER OR UPLOAD.\",\n"
+				"  \"public_key\": \"" + pubHex + "\",\n"
+				"  \"base_address\": \"" + baseAddr + "\",\n"
+				"  \"private_key_hex\": \"" + privHex.str() + "\"\n"
+				"}\n";
+			writeSensitiveFileExclusive(keyOutPath, keyJson.str());
+			keyJson.wipe();
+			privHex.wipe();
+		}
+
+		const std::string pubJson =
+			"{\n"
+			"  \"version\": 1,\n"
+			"  \"key_type\": \"tron_base_public_key\",\n"
+			"  \"note\": \"Safe to copy to GPU search host. Contains NO private key material.\",\n"
+			"  \"public_key\": \"" + pubHex + "\",\n"
+			"  \"base_address\": \"" + baseAddr + "\"\n"
+			"}\n";
+		writePublicFile(pubOutPath, pubJson, false);
+
+		baseKey.wipe();
+		if (outPublicData != nullptr) {
+			outPublicData->publicKey = *pubOpt;
+			outPublicData->publicKeyHex = pubHex;
+			outPublicData->baseAddress = baseAddr;
+		}
+		return true;
+	} catch (const std::exception &e) {
+		if (errorOut) *errorOut = e.what();
+		return false;
+	}
+}
+
+bool recoverSearchHitsOffline(
+	const SecretKey32 &baseKey,
+	const std::vector<SearchHitRecord> &targets,
+	std::vector<RecoveredKeyRecord> &outRecovered,
+	std::string *errorOut) {
+	outRecovered.clear();
+	if (targets.empty()) {
+		if (errorOut) *errorOut = "没有可还原的命中记录。";
+		return false;
+	}
+	const auto basePubOpt = derivePublicKey(baseKey);
+	if (!basePubOpt) {
+		if (errorOut) *errorOut = "基础私钥无效。";
+		return false;
+	}
+	outRecovered.reserve(targets.size());
+
+	for (size_t idx = 0; idx < targets.size(); ++idx) {
+		const auto &t = targets[idx];
+		if (!t.basePublicKeyHex.empty()) {
+			std::string parseErr;
+			const auto recPub = parsePublicKeyHex(t.basePublicKeyHex, &parseErr);
+			if (!recPub || *recPub != *basePubOpt) {
+				outRecovered.clear();
+				if (errorOut) {
+					*errorOut = "记录 #" + std::to_string(idx + 1) +
+					            " 的基础公钥与提供的基础私钥不匹配，已拒绝还原。";
+				}
+				return false;
+			}
+		}
+
+		const auto offsetOpt = Uint256::fromHex(t.offsetHex, true);
+		if (!offsetOpt) {
+			outRecovered.clear();
+			if (errorOut) {
+				*errorOut = "记录 #" + std::to_string(idx + 1) + " 包含非法 64 位十六进制偏移量。";
+			}
+			return false;
+		}
+
+		RecoveredKeyRecord rec;
+		rec.offsetHex = offsetOpt->toHexLower();
+		if (!combinePrivateKeyAndOffset(baseKey, *offsetOpt, rec.privateKey)) {
+			outRecovered.clear();
+			if (errorOut) {
+				*errorOut = "记录 #" + std::to_string(idx + 1) + " 产生非法标量 (k0 + s == 0 mod n)，已拒绝导出。";
+			}
+			return false;
+		}
+
+		const auto finalPubFromPriv = derivePublicKey(rec.privateKey);
+		const auto finalPubFromPub = deriveOffsetPublicKey(*basePubOpt, *offsetOpt);
+		if (!finalPubFromPriv || !finalPubFromPub || *finalPubFromPriv != *finalPubFromPub) {
+			outRecovered.clear();
+			if (errorOut) {
+				*errorOut = "记录 #" + std::to_string(idx + 1) + " 双路径验证失败 (k*G != P0 + s*G)！";
+			}
+			return false;
+		}
+
+		const std::string derivedAddr = publicKeyToTronAddress(*finalPubFromPriv);
+		const auto check = validateTronAddress(derivedAddr);
+		if (!check.formatValid || !check.checksumValid) {
+			outRecovered.clear();
+			if (errorOut) {
+				*errorOut = "记录 #" + std::to_string(idx + 1) + " 派生出的 TRON 地址未通过 Base58Check 校验！";
+			}
+			return false;
+		}
+
+		if (!t.address.empty() && derivedAddr != t.address) {
+			outRecovered.clear();
+			if (errorOut) {
+				*errorOut = "记录 #" + std::to_string(idx + 1) + " 地址不一致！预期=" + t.address +
+				            "，还原派生=" + derivedAddr + "，已拒绝导出。";
+			}
+			return false;
+		}
+
+		rec.address = derivedAddr;
+		rec.verified = true;
+		outRecovered.push_back(std::move(rec));
+	}
+	return true;
 }
 
 int runKeygenWorkflow(

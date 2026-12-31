@@ -1,22 +1,23 @@
 # TronAddressGen
 
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)
+![Qt6](https://img.shields.io/badge/GUI-Qt%206%20Widgets-41CD52.svg)
 ![OpenCL](https://img.shields.io/badge/OpenCL-1.2%20%7C%202.0%20%7C%203.0-green.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)
 ![Network](https://img.shields.io/badge/Network-100%25%20Offline-brightgreen.svg)
-![Tests](https://img.shields.io/badge/Tests-104%2F104%20Passed-success.svg)
 
-**安全、高性能、可独立验证的 TRON（波场）靓号地址生成器**（C++17 · OpenCL GPU · 多线程 CPU）。
+**安全、高性能、可独立验证的 TRON（波场）靓号地址生成器**（Qt 6 桌面图形界面 · C++17 · OpenCL GPU · 多线程 CPU）。
 
-本项目在原始 `profanity` / `TronAddressGen` 架构基础上完成了面向生产与资产安全标准的全面工程重构与安全加固：**采用操作系统级密码学安全随机数（OS CSPRNG）与三阶段公私钥分离搜索架构**（基础私钥不进入 GPU 显存），实现 GPU 命中结果的**主机 CPU 强制独立复核**，修复 10 位后缀漏检、Base58 栈越界与 256 位偏移进位缺陷，引入 secp256k1 快速模归约、融合 OpenCL 内核与数学无损前后缀预过滤，并补齐了多线程原生 CPU 后端、跨平台 CMake/VS2022 构建与全量自动化测试体系。
+本项目在原始 `profanity` / `TronAddressGen` 架构基础上完成了面向普通用户与生产资产安全标准的全面升级：**新增现代化简体中文 Qt 6 Widgets 桌面应用与免开发环境 Windows 绿色便携版 / 安装包**（普通用户下载后双击 `TronAddressGen.exe` 即可使用，无需安装 Visual Studio / CMake / Qt / OpenCL SDK）；底层采用**操作系统级密码学安全随机数（OS CSPRNG）与三阶段公私钥分离搜索架构**（基础私钥不进入 GPU 显存）、GPU 命中**主机 CPU 强制独立复核**、10 位后缀与 Base58 栈越界修复、secp256k1 快速模归约、融合 OpenCL 内核、数学无损预过滤与多线程原生 CPU 后端。
 
 > [!IMPORTANT]
-> **离线与零联网声明**：本程序强制完全本地离线运行，不包含任何网络请求、遥测或私钥上传逻辑，旧版 `--post` 参数已永久禁用，源码与编译产物均通过零网络库依赖自动化审计。
+> **离线与零联网声明**：本程序（含桌面 GUI 与 CLI）强制完全本地离线运行，不包含任何网络请求、遥测或私钥上传逻辑，未链接 `Qt6Network` / `libcurl` / `WinHTTP` / `WS2_32`，旧版 `--post` 参数已永久禁用，源码与编译产物均通过零网络库依赖自动化审计。
 
 ---
 
 ## 目录
 
+- [Windows 桌面版免开发环境使用](#windows-桌面版免开发环境使用)
 - [改版核心升级一览](#改版核心升级一览)
 - [密码学原理与三阶段安全架构](#密码学原理与三阶段安全架构)
 - [核心功能特性](#核心功能特性)
@@ -30,19 +31,39 @@
 
 ---
 
+## Windows 桌面版免开发环境使用
+
+普通用户**无需安装** Visual Studio 2022、CMake、Qt SDK、C++ 编译器或 OpenCL SDK，直接从 **GitHub Releases / Actions 产物**下载 Windows 64 位发布包即可：
+
+| 发布包 | 适用方式 | 使用步骤 |
+| --- | --- | --- |
+| `TronAddressGen-Windows-x64-Setup.exe` | **安装版（推荐）** | 双击安装程序（自动检测并合规安装微软官方 Visual C++ x64 运行库、创建桌面与开始菜单快捷方式，支持控制面板干净卸载）→ 双击启动 |
+| `TronAddressGen-Windows-x64-Portable.zip` | **绿色便携版** | 解压至任意目录 → 直接双击 `TronAddressGen.exe` 运行（同目录附带命令行工具 `TronAddressGen-cli.exe` 与官方 `vc_redist.x64.exe`） |
+
+桌面图形界面完整覆盖 6 大功能模块：
+- **首页概览**：软件版本、实时运行状态、CPU/GPU/OpenCL 运行环境检测（缺少显卡驱动时明确提示，绝不伪装 GPU 正常工作）、实时速度/累计次数/运行时间/命中数 KPI 与逐卡状态表；
+- **地址匹配设置**：可视化配置前缀/后缀/前后缀组合/34 位模板、实时格式与主网可达性校验、多规则独立条件管理与命中数限制；
+- **GPU 设备管理**：自动检测显卡型号/显存/计算单元/OpenCL 平台与驱动，支持自动/手动勾选单卡或多卡并发与无 GPU 提示；
+- **搜索控制与结果管理**：常驻控制栏支持开始、协作暂停、恢复、优雅停止（完整释放 OpenCL 资源）、清空结果与配置保存/加载；结果表格默认隐藏私钥，支持复制地址、查看 CPU 独立验证详情、导出公开 JSONL 与授权离线还原私钥；
+- **参数与运行日志**：普通模式隐藏复杂内核参数，高级模式支持 `work`/`inverse-size`/`inverse-multiple`/自动调优/缓存目录与分级脱敏日志；
+- **安全中心与密钥**：全部安全状态由运行期真实数据驱动，内置一键离线生成基础密钥对、加载公钥、离线还原与内置密码学/GPU/CPU 交叉自检。
+
+---
+
 ## 改版核心升级一览
 
 | 维度 | 原始版本 | 改版升级后 |
 | --- | --- | --- |
+| **交互与部署门槛** | 仅命令行，需用户自行安装 VS2022 并手动编译 | **Qt 6 Widgets 简体中文桌面 GUI**（`TronAddressGen.exe` 双击即用）+ **GitHub Actions 自动构建免开发环境便携版 ZIP 与 Setup.exe 安装包**，同时保留 `TronAddressGen-cli.exe` |
 | **私钥随机源** | `std::random_device + std::mt19937_64`（伪随机引擎），无群阶校验，Debug 曾硬编码种子 | 跨平台 OS CSPRNG（Windows `BCryptGenRandom` / Linux `getrandom` / macOS `SecRandomCopyBytes`）+ `1 ≤ k < n` 拒绝采样，失败即中止不降级 |
 | **密钥暴露面** | 单阶段直搜，完整 256 位私钥直接传入 GPU 显存与命令队列 | **默认三阶段公私钥分离**：GPU 仅接触基础公钥 `P0` 与公开偏移 `s`；离线还原 `k = (k0 + s) mod n`；旧模式须显式 `--unsafe-direct-key` |
-| **私钥输出与落盘** | 控制台直接打印完整明文私钥、无权限保护、无内存清零 | 默认隐藏私钥（脱敏显示），仅显式 `--export-key` 导出，POSIX `0600` / Windows 限权独占写入、禁止覆盖已有密钥文件、退出时 `secureZero` 清零 |
+| **私钥输出与落盘** | 控制台直接打印完整明文私钥、无权限保护、无内存清零 | 默认隐藏私钥（脱敏显示），仅显式 `--export-key` 或 GUI 明确授权导出，POSIX `0600` / Windows 限权独占写入、禁止覆盖已有密钥文件、退出时 `secureZero` 清零 |
 | **命中正确性复核** | 无独立复核，直接信任 GPU 输出与有缺陷的 256 位进位逻辑 | 修复 256 位偏移进位错误；**每条 GPU/CPU 命中均经主机独立重新派生复核**，不一致立即报错中止输出 |
 | **10 位后缀与内存安全** | 循环 `i > 10` 实际只比对 9 位；Base58 `digits[32]` / `addr[34]` 存在栈越界写 | 修复 1–10 位全长度前后缀精确匹配，改用安全 32 位 limb Base58（`digits[36]` / `out[40]`），新增植入 10 位前后缀及 9/10 负向回归测试 |
 | **匹配规则引擎** | 仅支持简单 34 位字符串，`cl_uchar` 规则计数超 255 溢出，无 Base58Check 校验 | 支持 `--prefix`/`--suffix`/`--rule PREFIX:SUFFIX`/`--matching`/规则文件、CRLF/LF/BOM/注释/去重、Base58Check 校验、不可达主网前缀拦截、256 条规则上限防溢出 |
-| **OpenCL 稳定性与性能** | 原始句柄多处泄漏、回调易死锁、3 内核显存往返、无预过滤、缓存缺少版本校验 | 全句柄 RAII 零泄漏、每设备独立线程调度、初始化后同步栅栏、secp256k1 快速模归约、融合 `profanity_iterate_tron` 内核、两级无损预过滤、SHA-256 内容寻址缓存自动回退 |
+| **OpenCL 稳定性与性能** | 原始句柄多处泄漏、回调易死锁、3 内核显存往返、无预过滤、缓存缺少版本校验 | 全句柄 RAII 零泄漏、Windows `/DELAYLOAD:OpenCL.dll` 缺驱动不崩溃、每设备独立线程调度与协作暂停/恢复、secp256k1 快速模归约、融合 `profanity_iterate_tron` 内核、两级无损预过滤、SHA-256 缓存自动回退 |
 | **硬件适配与调优** | 仅支持 OpenCL GPU，无自动调优与基准测试，仅提供 Windows VS 工程 | 新增 `--list-devices`、`--auto-tune`、`--benchmark` / `--bench-sweep`、**多线程原生 C++ CPU 后端**（无 GPU 自动回退），同时支持 **CMake（Linux/macOS/Windows）+ VS2022** |
-| **测试与审计体系** | 无单元测试、无交叉验证、残余 `--post` 参数 | 内置 `--self-test`（29 项）、C++ 单元与 `libsecp256k1`/OpenSSL 3 交叉验证（43 项）、CLI E2E（31 项）、无联网安全审计脚本 |
+| **测试与审计体系** | 无单元测试、无交叉验证、残余 `--post` 参数 | 内置 `--self-test`（29 项）、C++ 单元与 `libsecp256k1`/OpenSSL 3 交叉验证（43 项）、Qt 6 GUI 自动化测试（8 项）、CLI E2E（31 项）、跨平台无联网审计脚本与全新 Windows 洁净部署验收 |
 
 ---
 
@@ -399,6 +420,7 @@ python3 tests/test_cli_e2e.py --binary build/TronAddressGen
 - [测试报告 (`test_report.md`)](docs/optimization/test_report.md) — 全量 104 项自动化测试清单、多编译器验证结果与测试环境限制说明
 - [性能基准报告 (`benchmark_report.md`)](docs/optimization/benchmark_report.md) — 原始基线 vs 优化版实测数据、参数扫描、多设备负载均衡与物理 GPU 复现命令
 - [迁移与使用指南 (`migration_and_usage.md`)](docs/optimization/migration_and_usage.md) — 三阶段密钥完整操作手册、新旧参数兼容对照与多平台编译部署说明
+- [Windows GUI 与免开发环境发布验收报告 (`gui_release_report.md`)](docs/optimization/gui_release_report.md) — Qt 6 桌面分层架构、界面功能、依赖打包、GitHub Actions 流程与洁净环境验收结果
 
 ---
 

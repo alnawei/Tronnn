@@ -164,10 +164,12 @@ void Dispatcher::runDeviceWorker(
 	const ocl::DeviceInfo &devInfo,
 	const DeviceTuning &tuningIn,
 	std::atomic<bool> &stopFlag,
+	std::atomic<bool> *externalPause,
 	std::atomic<uint64_t> &totalVerifiedHits,
 	std::atomic<uint64_t> &totalVerificationFailures,
 	std::atomic<uint64_t> &totalDroppedHits,
 	std::vector<std::atomic<uint64_t>> &deviceCounters,
+	std::vector<std::atomic<int>> &deviceStates,
 	std::vector<DeviceBenchmarkMetrics> &deviceMetrics,
 	std::atomic<size_t> &readyWorkers,
 	std::atomic<size_t> &finishedWorkers,
@@ -177,6 +179,7 @@ void Dispatcher::runDeviceWorker(
 	std::vector<tron::RecoveredKeyRecord> &directModeKeys,
 	std::vector<std::string> &errors,
 	std::chrono::steady_clock::time_point globalStart) {
+	deviceStates[slot].store(static_cast<int>(DeviceRunState::Initializing), std::memory_order_relaxed);
 	DeviceTuning tuning = tuningIn;
 	DeviceBenchmarkMetrics metrics;
 	metrics.deviceIndex = devInfo.index;
@@ -365,6 +368,13 @@ void Dispatcher::runDeviceWorker(
 			          << "s, 缓存=" << (usedCache ? "命中" : "重新编译") << ")\n"
 			          << std::flush;
 		}
+		if (m_config.onLog) {
+			std::ostringstream lss;
+			lss << metrics.deviceType << "-" << devInfo.index << " (" << devInfo.deviceName
+			    << ") 初始化完成 (" << std::fixed << std::setprecision(2) << metrics.initSeconds
+			    << "s, 缓存=" << (usedCache ? "命中" : "重新编译") << ")";
+			m_config.onLog("INFO", lss.str());
+		}
 
 		// Synchronize all devices after initialization so timed searches/benchmarks start simultaneously
 		// without one device contending against another device's kernel compilation or init phase.
@@ -384,11 +394,14 @@ void Dispatcher::runDeviceWorker(
 		//   - Iteration 2: reads #1 results -> round becomes 2 (matches seed+2!); enqueues #2 (seed+3)
 		//   - Iteration k: reads #(k-1) results -> round becomes k (matches seed+k!)
 		const auto loopStart = std::chrono::steady_clock::now();
+		double pausedSecondsTotal = 0.0;
 		uint64_t round = 0;
 		uint64_t inverseMicrosTotal = 0;
 		uint64_t iterateMicrosTotal = 0;
 		uint64_t profiledRounds = 0;
 		const cl_uint zeroCounter = 0U;
+
+		deviceStates[slot].store(static_cast<int>(DeviceRunState::Running), std::memory_order_relaxed);
 
 		auto processCompletedRoundHits = [&](uint64_t completedRound) {
 			const uint32_t rawFoundCount = memResult[0].found;
@@ -437,16 +450,23 @@ void Dispatcher::runDeviceWorker(
 
 				if (!cpuOk) {
 					totalVerificationFailures.fetch_add(1, std::memory_order_relaxed);
-					std::lock_guard<std::mutex> lk(sharedMutex);
-					const std::string gpuAddr = tron::hash20ToTronAddress(r.foundHash);
-					const std::string msg =
-						"CRITICAL: GPU/CPU 独立复核不一致！(device #" + std::to_string(devInfo.index) +
-						", round=" + std::to_string(completedRound) + ", id=" + std::to_string(r.foundId) +
-						", GPU=" + gpuAddr + ", CPU=" + (derivedAddr.empty() ? "<invalid>" : derivedAddr) +
-						")，已中止输出以保护资产安全！";
-					errors.push_back(msg);
-					std::cerr << "\n[ERROR] " << msg << "\n" << std::flush;
+					std::string msg;
+					{
+						std::lock_guard<std::mutex> lk(sharedMutex);
+						const std::string gpuAddr = tron::hash20ToTronAddress(r.foundHash);
+						msg =
+							"CRITICAL: GPU/CPU 独立复核不一致！(device #" + std::to_string(devInfo.index) +
+							", round=" + std::to_string(completedRound) + ", id=" + std::to_string(r.foundId) +
+							", GPU=" + gpuAddr + ", CPU=" + (derivedAddr.empty() ? "<invalid>" : derivedAddr) +
+							")，已中止输出以保护资产安全！";
+						errors.push_back(msg);
+						std::cerr << "\n[ERROR] " << msg << "\n" << std::flush;
+					}
+					if (m_config.onLog) {
+						m_config.onLog("ERROR", msg);
+					}
 					tron::secureZero(&scalarVal, sizeof(scalarVal));
+					deviceStates[slot].store(static_cast<int>(DeviceRunState::Error), std::memory_order_relaxed);
 					stopFlag.store(true, std::memory_order_relaxed);
 					break;
 				}
@@ -454,72 +474,102 @@ void Dispatcher::runDeviceWorker(
 				// Verified hit! Check quit-count atomically under lock so exact quitCount is respected.
 				const auto elapsedSec = std::chrono::duration_cast<std::chrono::seconds>(
 					std::chrono::steady_clock::now() - globalStart).count();
-				std::lock_guard<std::mutex> lk(sharedMutex);
-				if (m_config.quitCount > 0 && totalVerifiedHits.load(std::memory_order_relaxed) >= m_config.quitCount) {
-					tron::secureZero(&scalarVal, sizeof(scalarVal));
-					stopFlag.store(true, std::memory_order_relaxed);
-					break;
-				}
+				tron::SearchHitRecord hitCopyForCallback;
+				bool notifyHit = false;
+				{
+					std::lock_guard<std::mutex> lk(sharedMutex);
+					if (m_config.quitCount > 0 && totalVerifiedHits.load(std::memory_order_relaxed) >= m_config.quitCount) {
+						tron::secureZero(&scalarVal, sizeof(scalarVal));
+						stopFlag.store(true, std::memory_order_relaxed);
+						break;
+					}
 
-				const uint64_t hitNum = totalVerifiedHits.fetch_add(1, std::memory_order_relaxed) + 1;
-				tron::SearchHitRecord rec;
-				rec.address = derivedAddr;
-				rec.hash20Hex = tron::bytesToHexLower(derivedHash20.data(), 20);
-				rec.offsetHex = m_config.unsafeDirectKeyMode ? "" : scalarVal.toHexLower();
-				rec.basePublicKeyHex = m_config.unsafeDirectKeyMode ? "" : m_config.basePublicKeyHex;
-				rec.ruleIndex = ruleIdx;
-				rec.ruleDesc = (ruleIdx < m_config.mode.rules.size()) ? m_config.mode.rules[ruleIdx].description : "";
-				rec.deviceLabel = metrics.deviceType + "-" + std::to_string(devInfo.index);
-				rec.elapsedSeconds = elapsedSec;
-				rec.cpuVerified = true;
+					const uint64_t hitNum = totalVerifiedHits.fetch_add(1, std::memory_order_relaxed) + 1;
+					tron::SearchHitRecord rec;
+					rec.address = derivedAddr;
+					rec.hash20Hex = tron::bytesToHexLower(derivedHash20.data(), 20);
+					rec.offsetHex = m_config.unsafeDirectKeyMode ? "" : scalarVal.toHexLower();
+					rec.basePublicKeyHex = m_config.unsafeDirectKeyMode ? "" : m_config.basePublicKeyHex;
+					rec.ruleIndex = ruleIdx;
+					rec.ruleDesc = (ruleIdx < m_config.mode.rules.size()) ? m_config.mode.rules[ruleIdx].description : "";
+					rec.deviceLabel = metrics.deviceType + "-" + std::to_string(devInfo.index);
+					rec.elapsedSeconds = elapsedSec;
+					rec.hitTimestamp = tron::currentLocalTimestamp();
+					rec.cpuVerified = true;
 
-				if (m_config.unsafeDirectKeyMode) {
-					tron::RecoveredKeyRecord krec;
-					krec.address = derivedAddr;
-					krec.offsetHex = "";
-					krec.privateKey.bytes = scalarVal.toBeBytes();
-					krec.verified = true;
+					if (m_config.unsafeDirectKeyMode) {
+						tron::RecoveredKeyRecord krec;
+						krec.address = derivedAddr;
+						krec.offsetHex = "";
+						krec.privateKey.bytes = scalarVal.toBeBytes();
+						krec.verified = true;
 
-					if (!m_config.quiet) {
-						std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec << "s | "
-						          << rec.deviceLabel << " | CPU复核:PASS] Address: " << rec.address
-						          << "  Rule: " << rec.ruleDesc;
-						if (m_config.showPrivateKey) {
-							tron::ScopedSecretString phex(scalarVal.toHexLower());
-							std::cout << "  Private: " << phex.str();
-							phex.wipe();
-						} else {
-							std::cout << "  Private: " << tron::redactSecretForLog(std::string(64, '*'));
+						if (!m_config.quiet) {
+							std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec << "s | "
+							          << rec.deviceLabel << " | CPU复核:PASS] Address: " << rec.address
+							          << "  Rule: " << rec.ruleDesc;
+							if (m_config.showPrivateKey) {
+								tron::ScopedSecretString phex(scalarVal.toHexLower());
+								std::cout << "  Private: " << phex.str();
+								phex.wipe();
+							} else {
+								std::cout << "  Private: " << tron::redactSecretForLog(std::string(64, '*'));
+							}
+							std::cout << "\n" << std::flush;
 						}
-						std::cout << "\n" << std::flush;
+						directModeKeys.push_back(std::move(krec));
+					} else {
+						if (!m_config.quiet) {
+							std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec << "s | "
+							          << rec.deviceLabel << " | CPU复核:PASS] Address: " << rec.address
+							          << "  Offset: " << rec.offsetHex
+							          << "  Rule: " << rec.ruleDesc << "\n"
+							          << std::flush;
+						}
+						if (!m_config.outputFile.empty()) {
+							tron::appendPublicSearchResultJsonl(m_config.outputFile, rec);
+						}
 					}
-					directModeKeys.push_back(std::move(krec));
-				} else {
-					if (!m_config.quiet) {
-						std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec << "s | "
-						          << rec.deviceLabel << " | CPU复核:PASS] Address: " << rec.address
-						          << "  Offset: " << rec.offsetHex
-						          << "  Rule: " << rec.ruleDesc << "\n"
-						          << std::flush;
+
+					if (m_config.onVerifiedHit) {
+						hitCopyForCallback = rec;
+						notifyHit = true;
 					}
-					if (!m_config.outputFile.empty()) {
-						tron::appendPublicSearchResultJsonl(m_config.outputFile, rec);
+					collectedHits.push_back(std::move(rec));
+					tron::secureZero(&scalarVal, sizeof(scalarVal));
+
+					if (m_config.quitCount > 0 && hitNum >= m_config.quitCount) {
+						stopFlag.store(true, std::memory_order_relaxed);
 					}
 				}
-
-				collectedHits.push_back(std::move(rec));
-				tron::secureZero(&scalarVal, sizeof(scalarVal));
-
-				if (m_config.quitCount > 0 && hitNum >= m_config.quitCount) {
-					stopFlag.store(true, std::memory_order_relaxed);
+				if (notifyHit) {
+					m_config.onVerifiedHit(hitCopyForCallback);
+				}
+				if (stopFlag.load(std::memory_order_relaxed)) {
 					break;
 				}
 			}
 		};
 
 		while (!stopFlag.load(std::memory_order_relaxed)) {
+			// Cooperative pause: finish in-flight GPU work cleanly so GPU rests with zero resource leak
+			if (externalPause != nullptr && externalPause->load(std::memory_order_relaxed)) {
+				clFinish(queue.get());
+				deviceStates[slot].store(static_cast<int>(DeviceRunState::Paused), std::memory_order_relaxed);
+				const auto pauseStart = std::chrono::steady_clock::now();
+				while (externalPause->load(std::memory_order_relaxed) && !stopFlag.load(std::memory_order_relaxed)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				}
+				pausedSecondsTotal += std::chrono::duration<double>(std::chrono::steady_clock::now() - pauseStart).count();
+				if (stopFlag.load(std::memory_order_relaxed)) {
+					break;
+				}
+				deviceStates[slot].store(static_cast<int>(DeviceRunState::Running), std::memory_order_relaxed);
+			}
+
 			if (m_config.durationSeconds > 0.0) {
-				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - loopStart).count();
+				const double elapsed =
+					std::chrono::duration<double>(std::chrono::steady_clock::now() - loopStart).count() - pausedSecondsTotal;
 				if (elapsed >= m_config.durationSeconds) {
 					break;
 				}
@@ -577,7 +627,8 @@ void Dispatcher::runDeviceWorker(
 		}
 
 		const auto loopEnd = std::chrono::steady_clock::now();
-		metrics.elapsedSeconds = std::chrono::duration<double>(loopEnd - loopStart).count();
+		metrics.elapsedSeconds = std::max(
+			0.0, std::chrono::duration<double>(loopEnd - loopStart).count() - pausedSecondsTotal);
 		metrics.totalHashes = deviceCounters[slot].load(std::memory_order_relaxed);
 		if (metrics.elapsedSeconds > 0.0) {
 			metrics.hashesPerSecond = static_cast<double>(metrics.totalHashes) / metrics.elapsedSeconds;
@@ -587,16 +638,33 @@ void Dispatcher::runDeviceWorker(
 			metrics.avgIterateKernelMs = static_cast<double>(iterateMicrosTotal) / (static_cast<double>(profiledRounds) * 1000.0);
 		}
 		metrics.tuning = tuning;
+		if (deviceStates[slot].load(std::memory_order_relaxed) != static_cast<int>(DeviceRunState::Error)) {
+			deviceStates[slot].store(static_cast<int>(DeviceRunState::Stopped), std::memory_order_relaxed);
+		}
 	} catch (const std::exception &e) {
-		std::lock_guard<std::mutex> lk(sharedMutex);
-		errors.push_back("Device #" + std::to_string(devInfo.index) + " (" + devInfo.deviceName + "): " + e.what());
-		stopFlag.store(true, std::memory_order_relaxed);
-		readyCv.notify_all();
+		const std::string errMsg = "Device #" + std::to_string(devInfo.index) + " (" + devInfo.deviceName + "): " + e.what();
+		{
+			std::lock_guard<std::mutex> lk(sharedMutex);
+			errors.push_back(errMsg);
+			stopFlag.store(true, std::memory_order_relaxed);
+			readyCv.notify_all();
+		}
+		deviceStates[slot].store(static_cast<int>(DeviceRunState::Error), std::memory_order_relaxed);
+		if (m_config.onLog) {
+			m_config.onLog("ERROR", errMsg);
+		}
 	} catch (...) {
-		std::lock_guard<std::mutex> lk(sharedMutex);
-		errors.push_back("Device #" + std::to_string(devInfo.index) + ": unknown exception");
-		stopFlag.store(true, std::memory_order_relaxed);
-		readyCv.notify_all();
+		const std::string errMsg = "Device #" + std::to_string(devInfo.index) + ": unknown exception";
+		{
+			std::lock_guard<std::mutex> lk(sharedMutex);
+			errors.push_back(errMsg);
+			stopFlag.store(true, std::memory_order_relaxed);
+			readyCv.notify_all();
+		}
+		deviceStates[slot].store(static_cast<int>(DeviceRunState::Error), std::memory_order_relaxed);
+		if (m_config.onLog) {
+			m_config.onLog("ERROR", errMsg);
+		}
 	}
 
 	// Wipe legacy seed memory unconditionally
@@ -607,7 +675,7 @@ void Dispatcher::runDeviceWorker(
 	finishedWorkers.fetch_add(1, std::memory_order_release);
 }
 
-DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop) {
+DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop, std::atomic<bool> *externalPause) {
 	DispatchRunSummary summary;
 	const size_t nDev = m_devices.size();
 	summary.perDevice.resize(nDev);
@@ -619,7 +687,9 @@ DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop) {
 	std::atomic<size_t> readyWorkers{0};
 	std::atomic<size_t> finishedWorkers{0};
 	std::vector<std::atomic<uint64_t>> deviceCounters(nDev);
+	std::vector<std::atomic<int>> deviceStates(nDev);
 	for (auto &c : deviceCounters) c.store(0, std::memory_order_relaxed);
+	for (auto &s : deviceStates) s.store(static_cast<int>(DeviceRunState::Initializing), std::memory_order_relaxed);
 
 	std::mutex sharedMutex;
 	std::condition_variable readyCv;
@@ -646,14 +716,14 @@ DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop) {
 	for (size_t i = 0; i < nDev; ++i) {
 		workers.emplace_back([&, i]() {
 			runDeviceWorker(
-				i, m_devices[i], m_tunings[i], internalStop,
+				i, m_devices[i], m_tunings[i], internalStop, externalPause,
 				totalVerifiedHits, totalVerificationFailures, totalDroppedHits,
-				deviceCounters, summary.perDevice, readyWorkers, finishedWorkers, readyCv, sharedMutex,
+				deviceCounters, deviceStates, summary.perDevice, readyWorkers, finishedWorkers, readyCv, sharedMutex,
 				summary.hits, directModeKeys, summary.errors, globalStart);
 		});
 	}
 
-	// Monitor thread in main caller: propagates external Ctrl+C and prints live speed line
+	// Monitor thread in main caller: propagates external stop/pause, prints live speed, and emits GUI telemetry
 	std::vector<SpeedSample> meters;
 	std::vector<uint64_t> prevCounts(nDev, 0);
 	for (size_t i = 0; i < nDev; ++i) {
@@ -661,6 +731,9 @@ DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop) {
 	}
 
 	auto lastPrint = std::chrono::steady_clock::now();
+	auto lastTick = lastPrint;
+	double activeMonitorSeconds = 0.0;
+
 	while (true) {
 		if (externalStop != nullptr && externalStop->load(std::memory_order_relaxed)) {
 			internalStop.store(true, std::memory_order_relaxed);
@@ -689,25 +762,60 @@ DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop) {
 		}
 
 		const auto now = std::chrono::steady_clock::now();
-		if (!m_config.quiet && std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPrint).count() >= 500) {
+		const bool isPaused = (externalPause != nullptr && externalPause->load(std::memory_order_relaxed));
+		if (!isPaused && readyWorkers.load(std::memory_order_acquire) >= nDev) {
+			activeMonitorSeconds += std::chrono::duration<double>(now - lastTick).count();
+		}
+		lastTick = now;
+
+		const auto sincePrintMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPrint).count();
+		const int64_t intervalMs = m_config.onStats ? 300 : 500;
+		if ((!m_config.quiet || m_config.onStats) && sincePrintMs >= intervalMs) {
 			lastPrint = now;
 			double totalSpeed = 0.0;
+			uint64_t totalHashAcc = 0;
 			std::ostringstream line;
+			LiveStatsSnapshot snap;
+			snap.paused = isPaused;
+			snap.activeElapsedSeconds = activeMonitorSeconds;
+			snap.verifiedHits = totalVerifiedHits.load(std::memory_order_relaxed);
+			snap.verificationFailures = totalVerificationFailures.load(std::memory_order_relaxed);
+			snap.droppedHits = totalDroppedHits.load(std::memory_order_relaxed);
+			snap.perDevice.reserve(nDev);
+
 			for (size_t i = 0; i < nDev; ++i) {
 				const uint64_t cur = deviceCounters[i].load(std::memory_order_relaxed);
 				const uint64_t delta = cur - prevCounts[i];
 				prevCounts[i] = cur;
-				if (delta > 0) {
+				totalHashAcc += cur;
+				if (!isPaused && delta > 0) {
 					meters[i].sample(static_cast<double>(delta));
 				}
-				const double spd = meters[i].getSpeed();
+				const double spd = isPaused ? 0.0 : meters[i].getSpeed();
 				totalSpeed += spd;
 				line << " " << ocl::deviceTypeToString(m_devices[i].deviceType) << m_devices[i].index
 				     << ": " << formatSpeed(spd);
+
+				DeviceLiveStatus ds;
+				ds.deviceIndex = m_devices[i].index;
+				ds.deviceName = m_devices[i].deviceName;
+				ds.deviceType = ocl::deviceTypeToString(m_devices[i].deviceType);
+				ds.state = static_cast<DeviceRunState>(deviceStates[i].load(std::memory_order_relaxed));
+				ds.hashesPerSecond = spd;
+				ds.totalHashes = cur;
+				snap.perDevice.push_back(std::move(ds));
 			}
-			std::lock_guard<std::mutex> lk(sharedMutex);
-			std::cerr << "\33[2K\r总速: " << formatSpeed(totalSpeed) << " -" << line.str()
-			          << " | 命中: " << totalVerifiedHits.load(std::memory_order_relaxed) << "\r" << std::flush;
+			snap.totalHashesPerSecond = totalSpeed;
+			snap.totalHashes = totalHashAcc;
+
+			if (m_config.onStats) {
+				m_config.onStats(snap);
+			}
+			if (!m_config.quiet) {
+				std::lock_guard<std::mutex> lk(sharedMutex);
+				std::cerr << "\33[2K\r总速: " << formatSpeed(totalSpeed) << " -" << line.str()
+				          << " | 命中: " << snap.verifiedHits << "\r" << std::flush;
+			}
 		}
 	}
 
@@ -735,6 +843,30 @@ DispatchRunSummary Dispatcher::run(std::atomic<bool> *externalStop) {
 	}
 	summary.totalHashes = sumHashes;
 	summary.totalHashesPerSecond = sumRate;
+
+	if (m_config.onStats) {
+		LiveStatsSnapshot finalSnap;
+		finalSnap.paused = false;
+		finalSnap.totalHashesPerSecond = 0.0;
+		finalSnap.totalHashes = summary.totalHashes;
+		finalSnap.activeElapsedSeconds = activeMonitorSeconds;
+		finalSnap.verifiedHits = summary.verifiedHits;
+		finalSnap.verificationFailures = summary.verificationFailures;
+		finalSnap.droppedHits = summary.droppedHits;
+		for (size_t i = 0; i < nDev; ++i) {
+			DeviceLiveStatus ds;
+			ds.deviceIndex = m_devices[i].index;
+			ds.deviceName = m_devices[i].deviceName;
+			ds.deviceType = ocl::deviceTypeToString(m_devices[i].deviceType);
+			ds.state = static_cast<DeviceRunState>(deviceStates[i].load(std::memory_order_relaxed));
+			ds.hashesPerSecond = 0.0;
+			ds.totalHashes = summary.perDevice[i].totalHashes;
+			ds.initSeconds = summary.perDevice[i].initSeconds;
+			ds.usedCache = summary.perDevice[i].usedCache;
+			finalSnap.perDevice.push_back(std::move(ds));
+		}
+		m_config.onStats(finalSnap);
+	}
 
 	// In explicit legacy direct-key mode, export verified keys ONLY if user explicitly passed --export-key
 	if (m_config.unsafeDirectKeyMode && !m_config.exportKeyFile.empty() && !directModeKeys.empty() &&

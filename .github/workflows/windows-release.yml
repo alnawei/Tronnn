@@ -1,0 +1,267 @@
+name: Windows Release Build & Clean Deployment Verification
+
+on:
+  push:
+    branches:
+      - main
+      - feat/windows-gui-desktop
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package-windows-x64:
+    name: Build Windows x64 GUI+CLI, Test & Package
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6 (Widgets, MSVC x64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.7.3"
+          host: "windows"
+          target: "desktop"
+          arch: "win64_msvc2019_64"
+          cache: true
+
+      - name: Setup MSVC x64 Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download official Microsoft Visual C++ x64 Redistributable
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "dist\vc_redist.x64.exe"
+          Get-Item "dist\vc_redist.x64.exe" | Format-List Name, Length
+
+      - name: Configure CMake (Release x64, Qt 6 GUI + CLI + Tests)
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
+            -DTRON_ENABLE_OPENCL=ON `
+            -DTRON_BUILD_GUI=ON `
+            -DTRON_BUILD_TESTS=ON
+
+      - name: Build Release x64
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          cmake --build build --config Release --parallel 2>&1 | Tee-Object -FilePath "artifacts\windows_build.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run C++ unit tests, CLI self-test, GUI tests, E2E & zero-network audit
+        run: |
+          $env:PATH = "$env:Qt6_DIR\bin;$env:PATH"
+          $report = "artifacts\windows_test_report.txt"
+          "=== Windows x64 Automated Verification Report ===" | Out-File -FilePath $report -Encoding utf8
+          "Runner OS: $([System.Environment]::OSVersion.VersionString)" | Out-File -Append -FilePath $report -Encoding utf8
+          "Qt6 Dir  : $env:Qt6_DIR" | Out-File -Append -FilePath $report -Encoding utf8
+
+          Write-Host ">>> 1. C++ Unit & Crypto Tests (tron_tests.exe)"
+          & .\build\Release\tron_tests.exe 2>&1 | Tee-Object -Append -FilePath $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host ">>> 2. CLI Built-in Self-Test (TronAddressGen-cli.exe --self-test)"
+          & .\build\Release\TronAddressGen-cli.exe --self-test --device-type all 2>&1 | Tee-Object -Append -FilePath $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host ">>> 3. Qt 6 GUI Automated Tests (tron_gui_tests.exe)"
+          & .\build\Release\tron_gui_tests.exe -v2 2>&1 | Tee-Object -Append -FilePath $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host ">>> 4. Zero-Network & Weak-PRNG Static + Binary Dependency Audit"
+          python tests\audit_no_network.py --binary build\Release\TronAddressGen.exe --binary build\Release\TronAddressGen-cli.exe 2>&1 | Tee-Object -Append -FilePath $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host ">>> 5. CLI End-to-End Workflow Tests"
+          python tests\test_cli_e2e.py --binary build\Release\TronAddressGen-cli.exe 2>&1 | Tee-Object -Append -FilePath $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect Qt 6 runtime via windeployqt (compliant, no raw dev VC++ DLLs)
+        run: |
+          $portable = "dist\portable"
+          if (Test-Path $portable) { Remove-Item -Recurse -Force $portable }
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+
+          Copy-Item "build\Release\TronAddressGen.exe" "$portable\TronAddressGen.exe"
+          Copy-Item "build\Release\TronAddressGen-cli.exe" "$portable\TronAddressGen-cli.exe"
+          Copy-Item "README.md" "$portable\README.md"
+          Copy-Item "packaging\windows\PORTABLE_README.txt" "$portable\使用说明.txt"
+          Copy-Item "dist\vc_redist.x64.exe" "$portable\vc_redist.x64.exe"
+          Copy-Item -Recurse "docs" "$portable\docs"
+
+          # Deploy Qt6 DLLs and platform/style plugins only (--no-compiler-runtime avoids copying raw MSVC DLLs)
+          & "$env:Qt6_DIR\bin\windeployqt.exe" --release --no-compiler-runtime --no-opengl-sw --no-system-d3d-compiler "$portable\TronAddressGen.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Ensure zero Qt6Network DLL is shipped
+          Get-ChildItem -Path $portable -Recurse -Filter "*Network*.dll" | Remove-Item -Force -ErrorAction SilentlyContinue
+
+      - name: Audit Windows PE DLL imports & OpenCL delay-load compliance
+        run: |
+          $depReport = "artifacts\windows_dependency_report.txt"
+          "=== TronAddressGen.exe PE Dependency Audit ===" | Out-File -FilePath $depReport -Encoding utf8
+          dumpbin /DEPENDENTS dist\portable\TronAddressGen.exe 2>&1 | Tee-Object -Append -FilePath $depReport
+          "`n=== TronAddressGen-cli.exe PE Dependency Audit ===" | Out-File -Append -FilePath $depReport -Encoding utf8
+          dumpbin /DEPENDENTS dist\portable\TronAddressGen-cli.exe 2>&1 | Tee-Object -Append -FilePath $depReport
+
+          $guiDeps = (dumpbin /DEPENDENTS dist\portable\TronAddressGen.exe | Out-String)
+          if ($guiDeps -notmatch "Image has the following delay load dependencies:\s*[\r\n]+\s*OpenCL\.dll") {
+            Write-Error "OpenCL.dll MUST be delay-loaded so GUI starts cleanly when no GPU driver is installed!"
+            exit 1
+          }
+          if ($guiDeps -match "Qt6Network|WINHTTP|WININET|WS2_32|libcurl") {
+            Write-Error "Forbidden network DLL detected in TronAddressGen.exe imports!"
+            exit 1
+          }
+          "`n=== Portable Directory Contents ===" | Out-File -Append -FilePath $depReport -Encoding utf8
+          Get-ChildItem -Recurse dist\portable | Select-Object FullName, Length | Format-Table -AutoSize | Out-File -Append -FilePath $depReport -Encoding utf8
+
+      - name: Build Portable ZIP (TronAddressGen-Windows-x64-Portable.zip)
+        run: |
+          $zipPath = "dist\TronAddressGen-Windows-x64-Portable.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "dist\portable\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Format-List Name, Length
+
+      - name: Build Windows Installer (TronAddressGen-Windows-x64-Setup.exe via Inno Setup)
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $isccPath = $defaultIscc
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath /DAppVersion=2.1.0 /DDistDir="..\..\dist\portable" /DOutputDir="..\..\dist" /DVcRedistPath="..\..\dist\vc_redist.x64.exe" "packaging\windows\TronAddressGen.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "dist\TronAddressGen-Windows-x64-Setup.exe" | Format-List Name, Length
+
+      - name: Generate SHA-256 Checksums
+        run: |
+          $files = @("dist\TronAddressGen-Windows-x64-Portable.zip", "dist\TronAddressGen-Windows-x64-Setup.exe")
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload Release Packages & Build/Test Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: TronAddressGen-Windows-x64-Release
+          path: |
+            dist\TronAddressGen-Windows-x64-Portable.zip
+            dist\TronAddressGen-Windows-x64-Setup.exe
+            dist\SHA256SUMS.txt
+            artifacts\windows_build.log
+            artifacts\windows_test_report.txt
+            artifacts\windows_dependency_report.txt
+
+  verify-clean-windows-deployment:
+    name: Verify Portable & Installer on Clean Windows (No Qt/VS/CMake on PATH)
+    needs: build-and-package-windows-x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: TronAddressGen-Windows-x64-Release
+          path: clean_pkg
+
+      - name: Verify Portable ZIP launches GUI & CLI with stripped minimal Windows PATH
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\CleanTest\Portable" | Out-Null
+          Expand-Archive -Path "clean_pkg\TronAddressGen-Windows-x64-Portable.zip" -DestinationPath "C:\CleanTest\Portable" -Force
+
+          # Strip PATH to bare Windows System32 only (no Qt, no MSVC, no CMake, no OpenCL SDK on PATH!)
+          $oldPath = $env:PATH
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          try {
+            Write-Host ">>> Launching Portable GUI smoke test (TronAddressGen.exe --gui-smoke-test)"
+            & "C:\CleanTest\Portable\TronAddressGen.exe" --gui-smoke-test 2>&1 | Tee-Object -FilePath "clean_windows_verification.txt"
+            if ($LASTEXITCODE -ne 0) { throw "Portable GUI smoke test failed with exit code $LASTEXITCODE" }
+
+            Write-Host ">>> Launching Portable CLI self-test (TronAddressGen-cli.exe --self-test)"
+            & "C:\CleanTest\Portable\TronAddressGen-cli.exe" --self-test 2>&1 | Tee-Object -Append -FilePath "clean_windows_verification.txt"
+            if ($LASTEXITCODE -ne 0) { throw "Portable CLI self-test failed with exit code $LASTEXITCODE" }
+          } finally {
+            $env:PATH = $oldPath
+          }
+
+      - name: Verify Setup.exe silent install, clean GUI launch, and clean uninstall
+        run: |
+          $installDir = "C:\CleanTest\Installed"
+          Write-Host ">>> Running TronAddressGen-Windows-x64-Setup.exe silently"
+          $p = Start-Process -FilePath (Resolve-Path "clean_pkg\TronAddressGen-Windows-x64-Setup.exe") `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed with exit code $($p.ExitCode)" }
+          if (-not (Test-Path "$installDir\TronAddressGen.exe")) { throw "Installed TronAddressGen.exe not found!" }
+
+          $oldPath = $env:PATH
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          try {
+            Write-Host ">>> Launching Installed GUI smoke test"
+            & "$installDir\TronAddressGen.exe" --gui-smoke-test 2>&1 | Tee-Object -Append -FilePath "clean_windows_verification.txt"
+            if ($LASTEXITCODE -ne 0) { throw "Installed GUI smoke test failed with exit code $LASTEXITCODE" }
+          } finally {
+            $env:PATH = $oldPath
+          }
+
+          Write-Host ">>> Running uninstaller silently"
+          $uninst = Join-Path $installDir "unins000.exe"
+          if (-not (Test-Path $uninst)) { throw "Uninstaller unins000.exe not found!" }
+          $u = Start-Process -FilePath $uninst -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($u.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path "$installDir\TronAddressGen.exe") { throw "TronAddressGen.exe still exists after uninstall!" }
+          "=== Clean Windows Portable + Install + Uninstall Verification: PASS ===" | Tee-Object -Append -FilePath "clean_windows_verification.txt"
+
+      - name: Upload Clean Windows Verification Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: Clean-Windows-Verification-Report
+          path: clean_windows_verification.txt
+
+  publish-github-release:
+    name: Publish GitHub Release (on v* tags)
+    needs: verify-clean-windows-deployment
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: TronAddressGen-Windows-x64-Release
+          path: release_assets
+
+      - name: Create GitHub Release with Portable ZIP & Setup EXE
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release_assets/TronAddressGen-Windows-x64-Portable.zip
+            release_assets/TronAddressGen-Windows-x64-Setup.exe
+            release_assets/SHA256SUMS.txt

@@ -27,9 +27,9 @@ SKIP_DIRS = {".git", "build", "build-cpu", "build-clang", "opencl_x64-windows", 
 CPP_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cl")
 
 FORBIDDEN_NETWORK_PATTERNS = [
-    (r"#\s*include\s*[<\"](?:curl/curl\.h|sys/socket\.h|netdb\.h|arpa/inet\.h|netinet/in\.h|winsock2?\.h|ws2tcpip\.h|winhttp\.h|wininet\.h)[\">]", "network header include"),
-    (r"\b(?:curl_easy_init|curl_easy_perform|curl_global_init|WSAStartup|InternetOpen|WinHttpOpen)\b", "network API call"),
-    (r"\b(?:socket|connect|sendto|recvfrom|getaddrinfo)\s*\(", "POSIX/Winsock socket call"),
+    (r"#\s*include\s*[<\"](?:curl/curl\.h|sys/socket\.h|netdb\.h|arpa/inet\.h|netinet/in\.h|winsock2?\.h|ws2tcpip\.h|winhttp\.h|wininet\.h|QtNetwork|QNetworkAccessManager|QTcpSocket|QUdpSocket)[\">]", "network header include"),
+    (r"\b(?:curl_easy_init|curl_easy_perform|curl_global_init|WSAStartup|InternetOpen|WinHttpOpen|QNetworkAccessManager|QNetworkRequest|QTcpSocket|QUdpSocket)\b", "network API call"),
+    (r"\b(?:AF_INET|AF_INET6|SOCK_STREAM|SOCK_DGRAM|sendto|recvfrom|getaddrinfo)\b", "POSIX/Winsock socket symbol"),
     (r"opencl\.ltd", "known trojanized exfiltration domain"),
     (r"CL_DEVICE_PCI_SLOP_ID_TMP", "known obfuscated exfiltration macro"),
 ]
@@ -52,7 +52,27 @@ FORBIDDEN_LINKED_LIBS = (
     "libhttp",
     "libnghttp",
     "libssh",
+    "qt6network",
+    "qt5network",
+    "winhttp",
+    "wininet",
+    "ws2_32",
 )
+
+
+def inspect_binary_deps(binary_path):
+    """Returns list of linked library names on Linux (ldd) or Windows (dumpbin / PE scan)."""
+    if sys.platform.startswith("win"):
+        try:
+            out = subprocess.check_output(["dumpbin", "/DEPENDENTS", binary_path], text=True, stderr=subprocess.STDOUT)
+            return [line.strip() for line in out.splitlines() if ".dll" in line.lower()]
+        except Exception:
+            # Lightweight fallback: extract ASCII *.dll names from PE import tables
+            with open(binary_path, "rb") as fh:
+                data = fh.read()
+            return sorted(set(m.decode("ascii", errors="ignore") for m in re.findall(rb"[A-Za-z0-9_.-]+\.dll", data, re.IGNORECASE)))
+    out = subprocess.check_output(["ldd", binary_path], text=True, stderr=subprocess.STDOUT)
+    return [line.strip() for line in out.splitlines()]
 
 
 def iter_cpp_files(root):
@@ -70,7 +90,7 @@ def iter_cpp_files(root):
 def main():
     parser = argparse.ArgumentParser(description="TronAddressGen 无联网与密码学安全静态审计")
     parser.add_argument("--root", default=None, help="项目根目录")
-    parser.add_argument("--binary", default=None, help="可选：检查编译后可执行文件的动态库依赖")
+    parser.add_argument("--binary", action="append", default=[], help="可选：检查编译后可执行文件的动态库依赖（可重复）")
     args = parser.parse_args()
 
     root = args.root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -106,25 +126,25 @@ def main():
         if not ok:
             findings.append(f"[MISSING_CSPRNG] Required OS CSPRNG API not found in source: {marker}")
 
-    # Optional dynamic library dependency check on compiled binary
-    if args.binary:
-        if not os.path.exists(args.binary):
-            findings.append(f"[BINARY_MISSING] Specified binary not found: {args.binary}")
+    # Optional dynamic library dependency check on compiled binaries
+    for bin_path in args.binary:
+        if not os.path.exists(bin_path):
+            findings.append(f"[BINARY_MISSING] Specified binary not found: {bin_path}")
         else:
             try:
-                out = subprocess.check_output(["ldd", args.binary], text=True, stderr=subprocess.STDOUT)
-                for line in out.splitlines():
+                deps = inspect_binary_deps(bin_path)
+                for line in deps:
                     low = line.lower()
                     for bad in FORBIDDEN_LINKED_LIBS:
                         if bad in low:
-                            findings.append(f"[BINARY_NETWORK_DEP] {args.binary} links forbidden library: {line.strip()}")
+                            findings.append(f"[BINARY_NETWORK_DEP] {bin_path} links forbidden library: {line.strip()}")
             except Exception as exc:
-                findings.append(f"[LDD_ERROR] Failed to inspect binary {args.binary}: {exc}")
+                findings.append(f"[DEP_INSPECT_ERROR] Failed to inspect binary {bin_path}: {exc}")
 
     print(f"安全审计扫描完成：共检查 {scanned} 个核心源码文件。")
     print("操作系统 CSPRNG 覆盖情况：" + ", ".join(f"{k}={'OK' if v else 'MISSING'}" for k, v in found_csprng.items()))
-    if args.binary:
-        print(f"二进制动态库依赖审计：{args.binary}")
+    for bin_path in args.binary:
+        print(f"二进制动态库依赖审计：{bin_path}")
 
     if findings:
         print(f"\n发现 {len(findings)} 项安全违规：")

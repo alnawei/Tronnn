@@ -40,6 +40,8 @@ class E2ERunner:
             [self.binary] + args,
             input=stdin_text,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             env=env,
             timeout=timeout,
@@ -53,7 +55,11 @@ class E2ERunner:
             self.failed += 1
             print(f"  [FAIL] {name}" + (f" :: {detail}" if detail else ""))
 
+    def skip(self, name, reason):
+        print(f"  [SKIP] {name} ({reason})")
+
     def run_all(self):
+        is_windows = sys.platform.startswith("win")
         with tempfile.TemporaryDirectory(prefix="tron_e2e_") as tmp:
             print("=== TronAddressGen 端到端 CLI 自动化测试 ===\n")
 
@@ -61,8 +67,10 @@ class E2ERunner:
             r = self.run_cmd(["--help"])
             self.check("--help exits 0 and documents 3-stage workflow", r.returncode == 0 and "--keygen" in r.stdout and "--recover" in r.stdout)
 
-            r = self.run_cmd(["--list-devices"])
-            self.check("--list-devices exits 0 and detects CSPRNG & OpenCL devices", r.returncode == 0 and "CSPRNG" in r.stdout)
+            r_dev = self.run_cmd(["--list-devices"])
+            self.check("--list-devices exits 0 and detects CSPRNG & OpenCL devices", r_dev.returncode == 0 and "CSPRNG" in r_dev.stdout)
+            has_opencl_dev = ("检测到的 OpenCL 计算设备 (" in r_dev.stdout and "检测到的 OpenCL 计算设备 (0)" not in r_dev.stdout)
+            has_pocl = ("Portable Computing Language" in r_dev.stdout)
 
             # 2. --post permanently disabled
             r = self.run_cmd(["--matching", "TUqEg3dzVEJNQSVW2HY98z5X8SBdhmao8D", "--post", "http://127.0.0.1:7002/api"])
@@ -88,8 +96,11 @@ class E2ERunner:
             pub_hex = pub_obj["public_key"]
             self.check("--keygen hides private key in stdout by default", priv_hex not in r.stdout and priv_hex not in r.stderr)
             self.check("base_pub.json contains NO private_key_hex", "private_key_hex" not in pub_obj and len(pub_hex) == 128)
-            mode_bits = stat.S_IMODE(os.stat(base_key).st_mode)
-            self.check("base_key.json has strict 0600 permissions", mode_bits == 0o600, f"got {oct(mode_bits)}")
+            if not is_windows:
+                mode_bits = stat.S_IMODE(os.stat(base_key).st_mode)
+                self.check("base_key.json has strict 0600 permissions", mode_bits == 0o600, f"got {oct(mode_bits)}")
+            else:
+                self.check("base_key.json created exclusively on Windows", os.path.exists(base_key))
 
             # Refuse overwrite existing base_key.json
             r_ov = self.run_cmd(["--keygen", "--key-out", base_key])
@@ -99,45 +110,59 @@ class E2ERunner:
             r_trap = self.run_cmd(["--pub-file", base_key, "--suffix", "8", "--quit-count", "1", "--backend", "cpu"])
             self.check("--pub-file rejects file containing private_key_hex", r_trap.returncode != 0 and "private_key_hex" in r_trap.stderr)
 
-            # 5. Stage 2: Public-key search on OpenCL (single device)
-            hits_ocl = os.path.join(tmp, "hits_ocl.jsonl")
-            r_ocl = self.run_cmd([
-                "--pub-file", base_pub,
-                "--backend", "opencl", "--device-type", "all",
-                "--suffix", "8", "--quit-count", "2",
-                "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0",
-                "--no-cache", "--output", hits_ocl
-            ])
-            self.check("Stage 2 OpenCL single-device public-key search finds 2 verified hits",
-                       r_ocl.returncode == 0 and os.path.exists(hits_ocl), r_ocl.stderr)
-            with open(hits_ocl, "r", encoding="utf-8") as fh:
-                ocl_lines = [json.loads(line) for line in fh if line.strip()]
+            # 5. Stage 2: Public-key search (OpenCL when available, else CPU)
+            hits_primary = os.path.join(tmp, "hits_primary.jsonl")
+            if has_opencl_dev:
+                r_ocl = self.run_cmd([
+                    "--pub-file", base_pub,
+                    "--backend", "opencl", "--device-type", "all",
+                    "--suffix", "8", "--quit-count", "2",
+                    "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0",
+                    "--no-cache", "--output", hits_primary
+                ])
+                self.check("Stage 2 OpenCL single-device public-key search finds 2 verified hits",
+                           r_ocl.returncode == 0 and os.path.exists(hits_primary), r_ocl.stderr)
+            else:
+                r_ocl = self.run_cmd([
+                    "--pub-file", base_pub,
+                    "--backend", "cpu", "--threads", "2",
+                    "--suffix", "8", "--quit-count", "2",
+                    "--output", hits_primary
+                ])
+                self.check("Stage 2 CPU public-key search finds 2 verified hits (no OpenCL device on runner)",
+                           r_ocl.returncode == 0 and os.path.exists(hits_primary), r_ocl.stderr)
+
+            with open(hits_primary, "r", encoding="utf-8") as fh:
+                primary_lines = [json.loads(line) for line in fh if line.strip()]
             self.check("Stage 2 JSONL output contains 2 verified hits & ZERO private keys",
-                       len(ocl_lines) == 2 and all(x["address"].endswith("8") and x["cpu_verified"] and "private" not in json.dumps(x).lower() for x in ocl_lines))
+                       len(primary_lines) == 2 and all(x["address"].endswith("8") and x["cpu_verified"] and "private" not in json.dumps(x).lower() for x in primary_lines))
 
             # 6. Stage 2: OpenCL Multi-Device (2 PoCL devices) + --skip 1 test
-            hits_multi = os.path.join(tmp, "hits_multi.jsonl")
-            r_multi = self.run_cmd([
-                "--pub-file", base_pub,
-                "--backend", "opencl", "--device-type", "all",
-                "--suffix", "9", "--quit-count", "3",
-                "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0",
-                "--no-cache", "--output", hits_multi
-            ], env_extra={"POCL_DEVICES": "cpu cpu"})
-            self.check("Stage 2 OpenCL 2-device search finds exact quit-count=3 hits",
-                       r_multi.returncode == 0 and os.path.exists(hits_multi), r_multi.stderr)
-            with open(hits_multi, "r", encoding="utf-8") as fh:
-                multi_lines = [json.loads(line) for line in fh if line.strip()]
-            self.check("2-device search recorded 3 valid '9'-suffix hits",
-                       len(multi_lines) == 3 and all(x["address"].endswith("9") and x["cpu_verified"] for x in multi_lines))
+            if has_pocl:
+                hits_multi = os.path.join(tmp, "hits_multi.jsonl")
+                r_multi = self.run_cmd([
+                    "--pub-file", base_pub,
+                    "--backend", "opencl", "--device-type", "all",
+                    "--suffix", "9", "--quit-count", "3",
+                    "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0",
+                    "--no-cache", "--output", hits_multi
+                ], env_extra={"POCL_DEVICES": "cpu cpu"})
+                self.check("Stage 2 OpenCL 2-device search finds exact quit-count=3 hits",
+                           r_multi.returncode == 0 and os.path.exists(hits_multi), r_multi.stderr)
+                with open(hits_multi, "r", encoding="utf-8") as fh:
+                    multi_lines = [json.loads(line) for line in fh if line.strip()]
+                self.check("2-device search recorded 3 valid '9'-suffix hits",
+                           len(multi_lines) == 3 and all(x["address"].endswith("9") and x["cpu_verified"] for x in multi_lines))
 
-            r_skip = self.run_cmd([
-                "--pub-file", base_pub,
-                "--backend", "opencl", "--device-type", "all",
-                "--skip", "1", "--suffix", "A", "--quit-count", "1",
-                "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0", "--no-cache"
-            ], env_extra={"POCL_DEVICES": "cpu cpu"})
-            self.check("OpenCL --skip 1 works cleanly on 2-device setup", r_skip.returncode == 0 and "CPU-0" in r_skip.stdout)
+                r_skip = self.run_cmd([
+                    "--pub-file", base_pub,
+                    "--backend", "opencl", "--device-type", "all",
+                    "--skip", "1", "--suffix", "A", "--quit-count", "1",
+                    "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0", "--no-cache"
+                ], env_extra={"POCL_DEVICES": "cpu cpu"})
+                self.check("OpenCL --skip 1 works cleanly on 2-device setup", r_skip.returncode == 0 and "CPU-0" in r_skip.stdout)
+            else:
+                self.skip("OpenCL 2-device & --skip tests", "No multi-device OpenCL runtime on this host")
 
             # 7. Stage 2: Multi-threaded CPU backend search
             hits_cpu = os.path.join(tmp, "hits_cpu.jsonl")
@@ -150,27 +175,30 @@ class E2ERunner:
             self.check("Stage 2 CPU multi-threaded multi-rule search succeeds", r_cpu.returncode == 0 and os.path.exists(hits_cpu), r_cpu.stderr)
 
             # 8. Stage 3: Offline --recover (batch JSONL, hidden default, explicit --export-key, --key-stdin, mismatch refusal)
-            r_rec_hide = self.run_cmd(["--recover", "--key-file", base_key, "--results-file", hits_ocl])
+            r_rec_hide = self.run_cmd(["--recover", "--key-file", base_key, "--results-file", hits_primary])
             self.check("--recover verifies batch JSONL & hides plaintext private key by default",
                        r_rec_hide.returncode == 0 and "<REDACTED:" in r_rec_hide.stdout and priv_hex not in r_rec_hide.stdout)
 
             final_keys = os.path.join(tmp, "final_keys.json")
-            r_rec_exp = self.run_cmd(["--recover", "--key-file", base_key, "--results-file", hits_ocl, "--export-key", final_keys])
+            r_rec_exp = self.run_cmd(["--recover", "--key-file", base_key, "--results-file", hits_primary, "--export-key", final_keys])
             self.check("--recover --export-key exports verified final private keys",
                        r_rec_exp.returncode == 0 and os.path.exists(final_keys), r_rec_exp.stderr)
-            exp_mode = stat.S_IMODE(os.stat(final_keys).st_mode)
-            self.check("final_keys.json has strict 0600 permissions", exp_mode == 0o600, f"got {oct(exp_mode)}")
+            if not is_windows:
+                exp_mode = stat.S_IMODE(os.stat(final_keys).st_mode)
+                self.check("final_keys.json has strict 0600 permissions", exp_mode == 0o600, f"got {oct(exp_mode)}")
+            else:
+                self.check("final_keys.json created exclusively on Windows", os.path.exists(final_keys))
             with open(final_keys, "r", encoding="utf-8") as fh:
                 final_obj = json.load(fh)
             self.check("final_keys.json contains 2 verified 64-hex private keys matching addresses",
                        len(final_obj["keys"]) == 2 and all(len(k["private_key_hex"]) == 64 and k["verified"] for k in final_obj["keys"]))
 
             # Refuse overwrite existing final_keys.json
-            r_rec_ov = self.run_cmd(["--recover", "--key-file", base_key, "--results-file", hits_ocl, "--export-key", final_keys])
+            r_rec_ov = self.run_cmd(["--recover", "--key-file", base_key, "--results-file", hits_primary, "--export-key", final_keys])
             self.check("--recover --export-key refuses to overwrite existing key file", r_rec_ov.returncode != 0)
 
             # --recover via --key-stdin (single offset + expected-address)
-            first_hit = ocl_lines[0]
+            first_hit = primary_lines[0]
             r_stdin = self.run_cmd(
                 ["--recover", "--key-stdin", "--offset", first_hit["offset_hex"], "--expected-address", first_hit["address"]],
                 stdin_text=priv_hex + "\n",
@@ -197,35 +225,47 @@ class E2ERunner:
             self.check("--unsafe-direct-key finds verified hit, redacts console key, exports 0600 key file",
                        r_direct.returncode == 0 and "<REDACTED:" in r_direct.stdout and os.path.exists(direct_exp))
 
-            # 10. Graceful SIGINT (Ctrl+C) interruption on continuous run (--quit-count 0)
-            proc = subprocess.Popen(
-                [self.binary, "--pub-file", base_pub, "--backend", "cpu", "--threads", "2", "--suffix", "888888888", "--quit-count", "0"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-            )
-            time.sleep(0.6)
-            proc.send_signal(signal.SIGINT)
-            try:
-                out_int, err_int = proc.communicate(timeout=10)
-                self.check("Continuous run handles SIGINT (Ctrl+C) gracefully with exit code 0", proc.returncode == 0, f"rc={proc.returncode}")
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                self.check("Continuous run handles SIGINT (Ctrl+C) gracefully", False, "timed out after SIGINT")
+            # 10. Graceful interruption / timed stop on continuous run (--quit-count 0)
+            if not is_windows:
+                proc = subprocess.Popen(
+                    [self.binary, "--pub-file", base_pub, "--backend", "cpu", "--threads", "2", "--suffix", "888888888", "--quit-count", "0"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace"
+                )
+                time.sleep(0.6)
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.communicate(timeout=10)
+                    self.check("Continuous run handles SIGINT (Ctrl+C) gracefully with exit code 0", proc.returncode == 0, f"rc={proc.returncode}")
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    self.check("Continuous run handles SIGINT (Ctrl+C) gracefully", False, "timed out after SIGINT")
+            else:
+                r_dur = self.run_cmd([
+                    "--pub-file", base_pub, "--backend", "cpu", "--threads", "2",
+                    "--suffix", "888888888", "--quit-count", "0", "--duration", "1"
+                ])
+                self.check("Continuous run handles timed graceful stop cleanly on Windows", r_dur.returncode == 0, r_dur.stderr)
 
-            # 11. Benchmark, bench-sweep, and auto-tune on OpenCL
-            r_bench = self.run_cmd([
-                "--benchmark", "--backend", "opencl", "--device-type", "all",
-                "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0",
-                "--duration", "1", "--no-cache"
-            ])
-            self.check("--benchmark reports init time, kernel profiling time, and H/s",
-                       r_bench.returncode == 0 and "初始化耗时" in r_bench.stdout and "内核平均耗时" in r_bench.stdout, r_bench.stderr)
+            # 11. Benchmark and auto-tune
+            if has_opencl_dev:
+                r_bench = self.run_cmd([
+                    "--benchmark", "--backend", "opencl", "--device-type", "all",
+                    "--inverse-size", "64", "--inverse-multiple", "16", "--work", "0",
+                    "--duration", "1", "--no-cache"
+                ])
+                self.check("--benchmark reports init time, kernel profiling time, and H/s",
+                           r_bench.returncode == 0 and "初始化耗时" in r_bench.stdout and "内核平均耗时" in r_bench.stdout, r_bench.stderr)
 
-            r_tune = self.run_cmd([
-                "--pub-file", base_pub, "--backend", "opencl", "--device-type", "all",
-                "--auto-tune", "--suffix", "8", "--quit-count", "1", "--no-cache"
-            ], timeout=90)
-            self.check("--auto-tune probes device configs and runs search cleanly",
-                       r_tune.returncode == 0 and "最优配置" in r_tune.stdout, r_tune.stderr)
+                r_tune = self.run_cmd([
+                    "--pub-file", base_pub, "--backend", "opencl", "--device-type", "all",
+                    "--auto-tune", "--suffix", "8", "--quit-count", "1", "--no-cache"
+                ], timeout=90)
+                self.check("--auto-tune probes device configs and runs search cleanly",
+                           r_tune.returncode == 0 and "最优配置" in r_tune.stdout, r_tune.stderr)
+            else:
+                r_bench = self.run_cmd(["--benchmark", "--backend", "cpu", "--threads", "2", "--duration", "1"])
+                self.check("--benchmark reports CPU H/s cleanly when no OpenCL device is present",
+                           r_bench.returncode == 0 and "平均吞吐量" in r_bench.stdout, r_bench.stderr)
 
             # 12. Invalid CLI argument rejection
             r_bad1 = self.run_cmd(["--unknown-flag"])

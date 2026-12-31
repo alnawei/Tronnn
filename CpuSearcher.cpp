@@ -57,7 +57,7 @@ CpuSearcher::CpuSearcher(CpuSearchConfig config) : m_config(std::move(config)) {
 	}
 }
 
-CpuSearchSummary CpuSearcher::run(std::atomic<bool> *externalStop) {
+CpuSearchSummary CpuSearcher::run(std::atomic<bool> *externalStop, std::atomic<bool> *externalPause) {
 	CpuSearchSummary summary;
 	unsigned int numThreads = m_config.threads;
 	if (numThreads == 0) {
@@ -93,6 +93,9 @@ CpuSearchSummary CpuSearcher::run(std::atomic<bool> *externalStop) {
 		}
 		std::cout << std::flush;
 	}
+	if (m_config.onLog) {
+		m_config.onLog("INFO", "CPU 多线程搜索已启动 (" + std::to_string(numThreads) + " 线程，批量逆元=" + std::to_string(batch) + ")");
+	}
 
 	std::vector<std::thread> workers;
 	workers.reserve(numThreads);
@@ -118,14 +121,26 @@ CpuSearchSummary CpuSearcher::run(std::atomic<bool> *externalStop) {
 				std::vector<tron::Uint256> dx(batch);
 				std::vector<tron::Uint256> invDx(batch);
 				uint64_t stepOffset = 0;
+				double workerPausedSeconds = 0.0;
 
 				while (!stopFlag.load(std::memory_order_relaxed)) {
 					if (externalStop != nullptr && externalStop->load(std::memory_order_relaxed)) {
 						stopFlag.store(true, std::memory_order_relaxed);
 						break;
 					}
+					if (externalPause != nullptr && externalPause->load(std::memory_order_relaxed)) {
+						const auto pauseBegin = std::chrono::steady_clock::now();
+						while (externalPause->load(std::memory_order_relaxed) &&
+						       !stopFlag.load(std::memory_order_relaxed) &&
+						       (externalStop == nullptr || !externalStop->load(std::memory_order_relaxed))) {
+							std::this_thread::sleep_for(std::chrono::milliseconds(50));
+						}
+						workerPausedSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - pauseBegin).count();
+						continue;
+					}
 					if (m_config.durationSeconds > 0.0) {
-						const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+						const double elapsed =
+							std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() - workerPausedSeconds;
 						if (elapsed >= m_config.durationSeconds) {
 							stopFlag.store(true, std::memory_order_relaxed);
 							break;
@@ -226,62 +241,76 @@ CpuSearchSummary CpuSearcher::run(std::atomic<bool> *externalStop) {
 
 							const auto elapsedSec = std::chrono::duration_cast<std::chrono::seconds>(
 								std::chrono::steady_clock::now() - start).count();
-							std::lock_guard<std::mutex> lk(sharedMutex);
-							if (m_config.quitCount > 0 && totalHits.load(std::memory_order_relaxed) >= m_config.quitCount) {
-								tron::secureZero(&hitScalar, sizeof(hitScalar));
-								stopFlag.store(true, std::memory_order_relaxed);
-								break;
-							}
+							tron::SearchHitRecord hitCopy;
+							bool notifyHit = false;
+							{
+								std::lock_guard<std::mutex> lk(sharedMutex);
+								if (m_config.quitCount > 0 && totalHits.load(std::memory_order_relaxed) >= m_config.quitCount) {
+									tron::secureZero(&hitScalar, sizeof(hitScalar));
+									stopFlag.store(true, std::memory_order_relaxed);
+									break;
+								}
 
-							const uint64_t hitNum = totalHits.fetch_add(1, std::memory_order_relaxed) + 1;
-							tron::SearchHitRecord rec;
-							rec.address = addr;
-							rec.hash20Hex = tron::bytesToHexLower(hash20.data(), 20);
-							rec.offsetHex = m_config.unsafeDirectKeyMode ? "" : hitScalar.toHexLower();
-							rec.basePublicKeyHex = m_config.unsafeDirectKeyMode ? "" : m_config.basePublicKeyHex;
-							rec.ruleIndex = matchedRule;
-							rec.ruleDesc = m_config.mode.rules[matchedRule].description;
-							rec.deviceLabel = "CPU-T" + std::to_string(tid);
-							rec.elapsedSeconds = elapsedSec;
-							rec.cpuVerified = true;
+								const uint64_t hitNum = totalHits.fetch_add(1, std::memory_order_relaxed) + 1;
+								tron::SearchHitRecord rec;
+								rec.address = addr;
+								rec.hash20Hex = tron::bytesToHexLower(hash20.data(), 20);
+								rec.offsetHex = m_config.unsafeDirectKeyMode ? "" : hitScalar.toHexLower();
+								rec.basePublicKeyHex = m_config.unsafeDirectKeyMode ? "" : m_config.basePublicKeyHex;
+								rec.ruleIndex = matchedRule;
+								rec.ruleDesc = m_config.mode.rules[matchedRule].description;
+								rec.deviceLabel = "CPU-T" + std::to_string(tid);
+								rec.elapsedSeconds = elapsedSec;
+								rec.hitTimestamp = tron::currentLocalTimestamp();
+								rec.cpuVerified = true;
 
-							if (m_config.unsafeDirectKeyMode) {
-								tron::RecoveredKeyRecord krec;
-								krec.address = addr;
-								krec.privateKey.bytes = hitScalar.toBeBytes();
-								krec.verified = true;
-								if (!m_config.quiet) {
-									std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec
-									          << "s | " << rec.deviceLabel << " | 复核:PASS] Address: " << addr
-									          << "  Rule: " << rec.ruleDesc;
-									if (m_config.showPrivateKey) {
-										tron::ScopedSecretString phex(hitScalar.toHexLower());
-										std::cout << "  Private: " << phex.str();
-										phex.wipe();
-									} else {
-										std::cout << "  Private: " << tron::redactSecretForLog(std::string(64, '*'));
+								if (m_config.unsafeDirectKeyMode) {
+									tron::RecoveredKeyRecord krec;
+									krec.address = addr;
+									krec.privateKey.bytes = hitScalar.toBeBytes();
+									krec.verified = true;
+									if (!m_config.quiet) {
+										std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec
+										          << "s | " << rec.deviceLabel << " | 复核:PASS] Address: " << addr
+										          << "  Rule: " << rec.ruleDesc;
+										if (m_config.showPrivateKey) {
+											tron::ScopedSecretString phex(hitScalar.toHexLower());
+											std::cout << "  Private: " << phex.str();
+											phex.wipe();
+										} else {
+											std::cout << "  Private: " << tron::redactSecretForLog(std::string(64, '*'));
+										}
+										std::cout << "\n" << std::flush;
 									}
-									std::cout << "\n" << std::flush;
+									directKeys.push_back(std::move(krec));
+								} else {
+									if (!m_config.quiet) {
+										std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec
+										          << "s | " << rec.deviceLabel << " | 复核:PASS] Address: " << addr
+										          << "  Offset: " << rec.offsetHex
+										          << "  Rule: " << rec.ruleDesc << "\n"
+										          << std::flush;
+									}
+									if (!m_config.outputFile.empty()) {
+										tron::appendPublicSearchResultJsonl(m_config.outputFile, rec);
+									}
 								}
-								directKeys.push_back(std::move(krec));
-							} else {
-								if (!m_config.quiet) {
-									std::cout << "\33[2K\r  [#" << hitNum << " | " << std::setw(4) << elapsedSec
-									          << "s | " << rec.deviceLabel << " | 复核:PASS] Address: " << addr
-									          << "  Offset: " << rec.offsetHex
-									          << "  Rule: " << rec.ruleDesc << "\n"
-									          << std::flush;
+
+								if (m_config.onVerifiedHit) {
+									hitCopy = rec;
+									notifyHit = true;
 								}
-								if (!m_config.outputFile.empty()) {
-									tron::appendPublicSearchResultJsonl(m_config.outputFile, rec);
+								summary.hits.push_back(std::move(rec));
+								tron::secureZero(&hitScalar, sizeof(hitScalar));
+
+								if (m_config.quitCount > 0 && hitNum >= m_config.quitCount) {
+									stopFlag.store(true, std::memory_order_relaxed);
 								}
 							}
-
-							summary.hits.push_back(std::move(rec));
-							tron::secureZero(&hitScalar, sizeof(hitScalar));
-
-							if (m_config.quitCount > 0 && hitNum >= m_config.quitCount) {
-								stopFlag.store(true, std::memory_order_relaxed);
+							if (notifyHit) {
+								m_config.onVerifiedHit(hitCopy);
+							}
+							if (stopFlag.load(std::memory_order_relaxed)) {
 								break;
 							}
 						}
@@ -300,26 +329,47 @@ CpuSearchSummary CpuSearcher::run(std::atomic<bool> *externalStop) {
 		});
 	}
 
-	// Progress display loop
+	// Progress display & live callback loop
+	auto lastTick = std::chrono::steady_clock::now();
+	uint64_t prevHashes = 0;
+	double activeElapsed = 0.0;
 	while (!stopFlag.load(std::memory_order_relaxed)) {
 		if (externalStop != nullptr && externalStop->load(std::memory_order_relaxed)) {
 			stopFlag.store(true, std::memory_order_relaxed);
 			break;
 		}
-		if (m_config.durationSeconds > 0.0) {
-			const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-			if (elapsed >= m_config.durationSeconds) {
-				stopFlag.store(true, std::memory_order_relaxed);
-				break;
-			}
-		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		const auto now = std::chrono::steady_clock::now();
+		const double dt = std::chrono::duration<double>(now - lastTick).count();
+		lastTick = now;
+		const bool isPaused = (externalPause != nullptr && externalPause->load(std::memory_order_relaxed));
+		if (!isPaused) {
+			activeElapsed += dt;
+		}
+		if (m_config.durationSeconds > 0.0 && activeElapsed >= m_config.durationSeconds) {
+			stopFlag.store(true, std::memory_order_relaxed);
+			break;
+		}
+
+		const uint64_t h = totalHashes.load(std::memory_order_relaxed);
+		const uint64_t deltaH = h - prevHashes;
+		prevHashes = h;
+		const double instRate = (!isPaused && dt > 0.0) ? (static_cast<double>(deltaH) / dt) : 0.0;
+
+		if (m_config.onStats) {
+			CpuLiveStats st;
+			st.paused = isPaused;
+			st.threadsUsed = numThreads;
+			st.hashesPerSecond = instRate;
+			st.totalHashes = h;
+			st.activeElapsedSeconds = activeElapsed;
+			st.verifiedHits = totalHits.load(std::memory_order_relaxed);
+			m_config.onStats(st);
+		}
 		if (!m_config.quiet) {
-			const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-			const uint64_t h = totalHashes.load(std::memory_order_relaxed);
-			const double rate = (elapsed > 0.0) ? (static_cast<double>(h) / elapsed) : 0.0;
+			const double avgRate = (activeElapsed > 0.0) ? (static_cast<double>(h) / activeElapsed) : 0.0;
 			std::lock_guard<std::mutex> lk(sharedMutex);
-			std::cerr << "\33[2K\rCPU 总速: " << formatCpuSpeed(rate)
+			std::cerr << "\33[2K\rCPU 总速: " << formatCpuSpeed(avgRate)
 			          << " (" << numThreads << " 线程) | 命中: " << totalHits.load(std::memory_order_relaxed)
 			          << "\r" << std::flush;
 		}
@@ -332,12 +382,21 @@ CpuSearchSummary CpuSearcher::run(std::atomic<bool> *externalStop) {
 		std::cerr << "\33[2K\r" << std::flush;
 	}
 
-	const auto end = std::chrono::steady_clock::now();
-	summary.elapsedSeconds = std::chrono::duration<double>(end - start).count();
+	summary.elapsedSeconds = std::max(activeElapsed, 1e-6);
 	summary.totalHashes = totalHashes.load(std::memory_order_relaxed);
 	summary.verifiedHits = totalHits.load(std::memory_order_relaxed);
 	if (summary.elapsedSeconds > 0.0) {
 		summary.hashesPerSecond = static_cast<double>(summary.totalHashes) / summary.elapsedSeconds;
+	}
+	if (m_config.onStats) {
+		CpuLiveStats finalSt;
+		finalSt.paused = false;
+		finalSt.threadsUsed = numThreads;
+		finalSt.hashesPerSecond = 0.0;
+		finalSt.totalHashes = summary.totalHashes;
+		finalSt.activeElapsedSeconds = activeElapsed;
+		finalSt.verifiedHits = summary.verifiedHits;
+		m_config.onStats(finalSt);
 	}
 
 	if (m_config.unsafeDirectKeyMode && !m_config.exportKeyFile.empty() && !directKeys.empty() && summary.errors.empty()) {

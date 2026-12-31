@@ -24,38 +24,42 @@ namespace tron {
 namespace {
 
 struct TestRunner {
-	int passed = 0;
-	int failed = 0;
-	int skipped = 0;
+	SelfTestReport report;
 	bool verbose = true;
 
 	void check(const std::string &name, bool ok, const std::string &detail = "") {
 		if (ok) {
-			++passed;
+			++report.passed;
+			report.items.push_back({name, "PASS", detail});
 			if (verbose) std::cout << "  [PASS] " << name << "\n";
 		} else {
-			++failed;
-			std::cout << "  [FAIL] " << name;
-			if (!detail.empty()) std::cout << " (" << detail << ")";
-			std::cout << "\n";
+			++report.failed;
+			report.items.push_back({name, "FAIL", detail});
+			if (verbose) {
+				std::cout << "  [FAIL] " << name;
+				if (!detail.empty()) std::cout << " (" << detail << ")";
+				std::cout << "\n";
+			}
 		}
 	}
 
 	void skip(const std::string &name, const std::string &reason) {
-		++skipped;
+		++report.skipped;
+		report.items.push_back({name, "SKIP", reason});
 		if (verbose) std::cout << "  [SKIP] " << name << " (" << reason << ")\n";
 	}
 };
 
 } // namespace
 
-int runSelfTest(const SelfTestOptions &opts) {
+SelfTestReport runSelfTestDetailed(const SelfTestOptions &opts) {
 	TestRunner tr;
 	tr.verbose = opts.verbose;
+	tr.report.csprngBackend = csprngBackendName();
 
 	if (opts.verbose) {
 		std::cout << "=== TronAddressGen 内置密码学与后端自检 ===\n";
-		std::cout << "OS CSPRNG: " << csprngBackendName() << "\n\n";
+		std::cout << "OS CSPRNG: " << tr.report.csprngBackend << "\n\n";
 	}
 
 	// 1. Keccak-256 vs NIST SHA3-256 check (critical for TRON!)
@@ -383,9 +387,14 @@ int runSelfTest(const SelfTestOptions &opts) {
 #endif
 
 	if (opts.verbose) {
-		std::cout << "\n自检完成: 通过=" << tr.passed << ", 失败=" << tr.failed << ", 跳过=" << tr.skipped << "\n";
+		std::cout << "\n自检完成: 通过=" << tr.report.passed << ", 失败=" << tr.report.failed << ", 跳过=" << tr.report.skipped << "\n";
 	}
-	return (tr.failed == 0) ? 0 : 1;
+	return tr.report;
+}
+
+int runSelfTest(const SelfTestOptions &opts) {
+	const SelfTestReport rep = runSelfTestDetailed(opts);
+	return (rep.failed == 0) ? 0 : 1;
 }
 
 } // namespace tron

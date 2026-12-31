@@ -104,7 +104,19 @@ struct DeviceInfo {
 	cl_int pciSlotId = -1;
 };
 
-// Enumerates OpenCL devices matching `deviceType` safely (handles 0 platforms and CL_DEVICE_NOT_FOUND).
+struct RuntimeStatus {
+	bool dllAvailable = false;
+	bool hasPlatforms = false;
+	size_t platformCount = 0;
+	std::string summary;
+	std::string diagnostic;
+};
+
+// Probes whether the host OS has a loadable OpenCL runtime (and how many platforms exist)
+// without crashing when OpenCL.dll is absent on fresh Windows systems (with /DELAYLOAD:OpenCL.dll).
+RuntimeStatus probeRuntimeStatus();
+
+// Enumerates OpenCL devices matching `deviceType` safely (handles missing OpenCL.dll, 0 platforms, and CL_DEVICE_NOT_FOUND).
 std::vector<DeviceInfo> enumerateDevices(cl_device_type deviceType);
 
 // Formats a device type bitmask (e.g., "GPU", "CPU", "ACCELERATOR").

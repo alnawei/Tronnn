@@ -8,6 +8,13 @@
 #include <fstream>
 #include <sstream>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifndef CL_DEVICE_PCI_BUS_ID_NV
 #define CL_DEVICE_PCI_BUS_ID_NV 0x4008
 #endif
@@ -140,8 +147,52 @@ std::string deviceTypeToString(cl_device_type type) {
 	return "OTHER";
 }
 
+RuntimeStatus probeRuntimeStatus() {
+	RuntimeStatus st;
+#if defined(_WIN32)
+	HMODULE hMod = LoadLibraryW(L"OpenCL.dll");
+	if (hMod == nullptr) {
+		st.dllAvailable = false;
+		st.hasPlatforms = false;
+		st.platformCount = 0;
+		st.summary = "未检测到 OpenCL.dll 运行时";
+		st.diagnostic = "当前系统缺少 OpenCL.dll（尚未安装兼容的 NVIDIA / AMD / Intel 显卡驱动）。请安装官方显卡驱动以启用 GPU 加速，或切换至 CPU 后端运行。";
+		return st;
+	}
+	FreeLibrary(hMod);
+#endif
+	st.dllAvailable = true;
+
+	cl_uint platformCount = 0;
+	const cl_int res = clGetPlatformIDs(0, nullptr, &platformCount);
+	if (res == CL_PLATFORM_NOT_FOUND_KHR || res == CL_DEVICE_NOT_FOUND || platformCount == 0) {
+		st.hasPlatforms = false;
+		st.platformCount = 0;
+		st.summary = "OpenCL 运行时存在，但未检测到可用平台";
+		st.diagnostic = "已检测到 OpenCL 运行库，但未注册任何 OpenCL 计算平台。请确认已安装支持 OpenCL 的 GPU 驱动程序。";
+		return st;
+	}
+	if (res != CL_SUCCESS) {
+		st.hasPlatforms = false;
+		st.platformCount = 0;
+		st.summary = "OpenCL 平台探测异常 (" + errorToString(res) + ")";
+		st.diagnostic = "调用 clGetPlatformIDs 返回错误 " + errorToString(res) + "，请检查显卡驱动状态。";
+		return st;
+	}
+
+	st.hasPlatforms = true;
+	st.platformCount = static_cast<size_t>(platformCount);
+	st.summary = "OpenCL 正常（检测到 " + std::to_string(st.platformCount) + " 个平台）";
+	return st;
+}
+
 std::vector<DeviceInfo> enumerateDevices(cl_device_type deviceType) {
 	std::vector<DeviceInfo> out;
+
+	const RuntimeStatus rt = probeRuntimeStatus();
+	if (!rt.dllAvailable || !rt.hasPlatforms) {
+		return out;
+	}
 
 	cl_uint platformCount = 0;
 	const cl_int platCountRes = clGetPlatformIDs(0, nullptr, &platformCount);

@@ -7,8 +7,18 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
+
+struct CpuLiveStats {
+	bool paused = false;
+	unsigned int threadsUsed = 0;
+	double hashesPerSecond = 0.0;
+	uint64_t totalHashes = 0;
+	double activeElapsedSeconds = 0.0;
+	uint64_t verifiedHits = 0;
+};
 
 struct CpuSearchConfig {
 	Mode mode;
@@ -26,6 +36,11 @@ struct CpuSearchConfig {
 	std::string outputFile;
 	std::string exportKeyFile;
 	bool showPrivateKey = false;
+
+	// Optional live telemetry & hit callbacks for GUI / controller layer (all public data only)
+	std::function<void(const CpuLiveStats &)> onStats;
+	std::function<void(const tron::SearchHitRecord &)> onVerifiedHit;
+	std::function<void(const std::string &level, const std::string &message)> onLog;
 };
 
 struct CpuSearchSummary {
@@ -42,7 +57,7 @@ class CpuSearcher {
 public:
 	explicit CpuSearcher(CpuSearchConfig config);
 
-	CpuSearchSummary run(std::atomic<bool> *externalStop = nullptr);
+	CpuSearchSummary run(std::atomic<bool> *externalStop = nullptr, std::atomic<bool> *externalPause = nullptr);
 
 private:
 	CpuSearchConfig m_config;
