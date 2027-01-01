@@ -160,19 +160,47 @@ public:
 	QString publicKeyHex() const { return QString::fromStdString(m_publicKeyData.publicKeyHex); }
 	QString baseAddress() const { return QString::fromStdString(m_publicKeyData.baseAddress); }
 	QString publicKeySourcePath() const { return m_publicKeySourcePath; }
+	// Remembers ONLY the file path (NEVER key bytes) of a base_key file created in this session for convenient Stage 3 prefill.
+	QString lastGeneratedKeyPath() const { return m_lastGeneratedKeyPath; }
 	QString lastRecoveryStatus() const { return m_lastRecoveryStatus; }
 	uint64_t totalSessionVerifiedHits() const { return m_totalSessionVerifiedHits; }
 	uint64_t totalSessionVerificationFailures() const { return m_totalSessionVerificationFailures; }
+
+	// Writable default directory for offline key files (avoids read-only Program Files directories on Windows).
+	static QString defaultKeyWorkspaceDir();
+	static QString makeUniqueJsonFilePath(const QString &directory, const QString &filePrefix);
 
 	// Stage 1: generates (k0, P0) via OS CSPRNG, writes k0 to keyOutPath (0600, no overwrite) and P0 to pubOutPath,
 	// wipes k0 immediately, and loads ONLY P0 into controller memory.
 	bool generateBaseKeypair(const QString &keyOutPath, const QString &pubOutPath, QString &errorOut);
 
+	// One-click Stage 1 helper: creates timestamped non-colliding base_key/base_pub files in `directory` and loads ONLY P0.
+	bool quickGenerateBaseKeypairInDir(
+		const QString &directory,
+		QString &outKeyPath,
+		QString &outPubPath,
+		QString &errorOut);
+
 	// Loads P0 from base_pub.json (rejects files containing private_key_hex) or raw public key hex.
 	bool loadPublicKeyFromFile(const QString &pubFilePath, QString &errorOut);
 	bool setPublicKeyFromHex(const QString &pubHex, QString &errorOut);
 
-	// Stage 3: offline recovery & authorized export (loads/wipes baseKey strictly inside call scope).
+	// Stage 3: transient offline recovery (caller owns RAII RecoveredKeyRecord vector whose SecretKey32 wipes on destruction).
+	bool recoverKeysTransient(
+		const QString &keyFilePath,
+		const QByteArray &inlinePrivateKeyHexUtf8,
+		const QVector<GuiHitItem> &hitsToRecover,
+		std::vector<tron::RecoveredKeyRecord> &outRecovered,
+		QString &errorOut);
+
+	// Stage 3: exports already-verified recovered records exclusively (0600 / CREATE_NEW, never overwrites).
+	bool exportRecoveredRecordsExclusive(
+		const QString &exportPath,
+		const std::vector<tron::RecoveredKeyRecord> &records,
+		QString &summaryOut,
+		QString &errorOut);
+
+	// Stage 3: offline recovery & authorized export in one call (loads/wipes baseKey strictly inside call scope).
 	bool recoverAndExportKeys(
 		const QString &keyFilePath,
 		const QByteArray &inlinePrivateKeyHexUtf8,
@@ -238,6 +266,7 @@ private:
 	bool m_hasPublicKey = false;
 	tron::PublicKeyFileData m_publicKeyData;
 	QString m_publicKeySourcePath;
+	QString m_lastGeneratedKeyPath; // Path string ONLY (never holds key material)
 	QString m_lastRecoveryStatus = "尚未执行离线还原（就绪）";
 
 	std::atomic<bool> m_running{false};

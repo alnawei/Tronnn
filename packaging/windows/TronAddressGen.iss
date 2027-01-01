@@ -2,7 +2,7 @@
 ; Builds TronAddressGen-Windows-x64-Setup.exe with Qt 6 runtime and official Microsoft vc_redist.x64.exe
 
 #ifndef AppVersion
-  #define AppVersion "2.1.0"
+  #define AppVersion "2.2.0"
 #endif
 #ifndef DistDir
   #define DistDir "..\..\dist\portable"

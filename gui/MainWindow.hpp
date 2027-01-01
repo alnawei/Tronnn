@@ -36,7 +36,7 @@ protected:
 	void closeEvent(QCloseEvent *event) override;
 
 private slots:
-	// Search control bar actions
+	// Search control bar & workbench actions
 	void onStartClicked();
 	void onPauseClicked();
 	void onResumeClicked();
@@ -44,6 +44,10 @@ private slots:
 	void onClearResultsClicked();
 	void onSaveConfigClicked();
 	void onLoadConfigClicked();
+	void onQuickKeySetupClicked();
+	void onHomeQuickInputChanged();
+	void onHomeQuitSpinChanged(int value);
+	void onRulesQuitSpinChanged(int value);
 
 	// Rules page actions
 	void onRuleTypeChanged(int idx);
@@ -58,7 +62,7 @@ private slots:
 	void onAutoSelectGpuToggled(bool checked);
 	void onDeviceTableItemChanged(QTableWidgetItem *item);
 
-	// Results page actions
+	// Results actions (shared by Workbench & Results page)
 	void onCopyAddressClicked();
 	void onInspectHitClicked();
 	void onExportPublicResultsClicked();
@@ -89,7 +93,8 @@ private slots:
 	void onRecoveryStatusUpdated(const QString &statusText);
 
 private:
-	void applyModernStyleSheet();
+	void applyAppleStyleSheet();
+	void setupMenuBar();
 	void setupUi();
 	QWidget *buildTopControlBar();
 	QWidget *buildDashboardPage();
@@ -99,6 +104,10 @@ private:
 	QWidget *buildSettingsPage();
 	QWidget *buildSecurityPage();
 
+	void syncHomeQuickPanelFromRules();
+	void updateHomeAddressPreview();
+	void appendHitToHomeTable(const GuiHitItem &hit, int hitIndex);
+	void recoverSingleHitByIndex(int hitIndex);
 	void rebuildRulesTable();
 	void updateControlButtonsState(bool running, bool paused);
 	void updateSecurityIndicators();
@@ -111,31 +120,36 @@ private:
 	QListWidget *m_navList = nullptr;
 	QStackedWidget *m_pages = nullptr;
 
-	// Top persistent search control bar
+	// Top persistent Apple-style toolbar
 	QLabel *m_topStateBadge = nullptr;
-	QLabel *m_topPubKeyBadge = nullptr;
+	QPushButton *m_topPubKeyBtn = nullptr;
 	QPushButton *m_btnStart = nullptr;
 	QPushButton *m_btnPause = nullptr;
 	QPushButton *m_btnResume = nullptr;
 	QPushButton *m_btnStop = nullptr;
-	QPushButton *m_btnClear = nullptr;
-	QPushButton *m_btnSaveCfg = nullptr;
-	QPushButton *m_btnLoadCfg = nullptr;
 
-	// Page 0: Dashboard
-	QLabel *m_dashVersionLabel = nullptr;
+	// Page 0: Unified Workbench (Dashboard + Quick Search + Live Results)
 	QLabel *m_dashStatusValue = nullptr;
-	QLabel *m_dashCpuValue = nullptr;
-	QLabel *m_dashGpuValue = nullptr;
-	QLabel *m_dashOpenclValue = nullptr;
+	QLabel *m_dashHardwareLine = nullptr;
 	QLabel *m_dashOpenclWarnBanner = nullptr;
+	QLineEdit *m_homePrefixEdit = nullptr;
+	QLineEdit *m_homeSuffixEdit = nullptr;
+	QSpinBox *m_homeQuitSpin = nullptr;
+	QCheckBox *m_homeCaseCheck = nullptr;
+	QLabel *m_homePreviewLabel = nullptr;
+	QLabel *m_homeValidationLabel = nullptr;
+	QPushButton *m_homeMultiRuleBadge = nullptr;
+	QPushButton *m_homePrimaryStartBtn = nullptr;
 	QLabel *m_kpiSpeed = nullptr;
 	QLabel *m_kpiTotalHashes = nullptr;
 	QLabel *m_kpiElapsed = nullptr;
 	QLabel *m_kpiHits = nullptr;
-	QTableWidget *m_dashDeviceTable = nullptr;
+	QTableWidget *m_homeHitsTable = nullptr;
+	QPushButton *m_homeBtnRecoverAll = nullptr;
+	QPushButton *m_homeBtnClear = nullptr;
+	bool m_syncingQuickRule = false;
 
-	// Page 1: Address Matching Rules
+	// Page 1: Advanced Address Matching Rules
 	QComboBox *m_ruleTypeCombo = nullptr;
 	QLineEdit *m_prefixEdit = nullptr;
 	QLineEdit *m_suffixEdit = nullptr;
@@ -159,8 +173,9 @@ private:
 	QTableWidget *m_devicesTable = nullptr;
 	bool m_updatingDevicesTable = false;
 
-	// Page 3: Search Results
+	// Page 3: All Search Results
 	QTableWidget *m_resultsTable = nullptr;
+	QPushButton *m_btnClearResultsPage = nullptr;
 	QVector<GuiHitItem> m_hits;
 
 	// Page 4: Parameters & Logs

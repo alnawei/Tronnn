@@ -34,17 +34,17 @@ flowchart TB
 
 ---
 
-## 2. 主界面 7 大功能模块验收对照
+## 2. 主界面 7 大功能模块与 v2.2.0 Apple HIG 体验升级对照
 
 | 功能模块 | 对应实现文件与组件 | 已实现能力 |
 | --- | --- | --- |
-| **1. 首页概览** | `MainWindow::buildDashboardPage` | 显示软件名称与版本（`v2.1.0`）、实时运行状态徽章、CPU 状态、GPU 状态、OpenCL 运行环境（缺失时显示明确告警横幅）、4 项实时 KPI（当前搜索速度、累计搜索次数、运行时间、总命中数量）以及逐设备实时状态表 |
-| **2. 地址匹配设置** | `MainWindow::buildRulesPage` | 可视化配置前缀、后缀、前缀+后缀组合（AND）、完整 34 位地址模板（可设前后缀位数与严格校验和）；输入时实时校验 Base58 合法性、1–10 位边界与波场主网可达前缀区间；支持多规则列表（单规则独立大小写/校验条件、启用/禁用、`.txt` 导入）与命中数量限制 |
+| **1. 首页合一工作台** | `MainWindow::buildDashboardPage` | 采用 `dickwu/apple-design-skill` 语义色板（`#F2F2F7` 分组画布、通透浅灰侧栏、`14px` 卡片、WCAG 4.5:1+ `#0071EC` 主按钮与 `#DE332A` 警示色）；**首页集成快速前/后缀输入、34 位波场地址实时视觉预览与校验、一键引导建密钥并启动、4 项 KPI、紧凑硬件条与带行内「复制地址 / 获取私钥」按钮的实时命中列表** |
+| **2. 高级多规则设置** | `MainWindow::buildRulesPage` | 与首页单规则双向同步；支持前缀/后缀/组合 (AND)/34 位完整地址模板、多规则列表（上限 256 条）、`.txt` 导入与命中数量限制 |
 | **3. GPU 设备管理** | `MainWindow::buildDevicesPage` | 启动自动检测 GPU 型号、显存（MiB）、计算单元（CU）、OpenCL 平台、驱动/OpenCL 版本与状态；支持自动全选 GPU、手动逐卡启用/禁用、多 GPU 并发、逐卡实时速度显示及无可用 GPU 明确告警 |
-| **4. 搜索控制** | `MainWindow::buildTopControlBar` | 常驻顶栏提供开始搜索、协作暂停、恢复搜索、优雅停止、清空结果、保存配置（仅公开 JSON，绝不含私钥）与加载配置 |
-| **5. 搜索结果管理** | `MainWindow::buildResultsPage` + `HitDetailDialog` + `OfflineRecoverDialog` | 6 列表格（`序号 \| TRON 地址 \| 匹配规则 \| 命中时间 \| 验证状态 \| 私钥`），私钥默认显示“已隐藏（需离线授权导出）”且不进入普通日志；支持复制地址、查看独立验证详情、导出公开 JSONL、经明确安全确认后执行阶段 3 离线还原与独占私钥导出 |
-| **6. 参数设置** | `MainWindow::buildSettingsPage` | 普通模式隐藏复杂参数（仅展示结果保存目录、日志级别、自动调优开关）；切换高级模式后展开 GPU 工作组大小 (`work`)、Kernel 批次 (`inverse-multiple`)、`inverse-size`、`work-max`、缓存配置、CPU 线程数与一键实测自动调优；附带分级脱敏实时日志 |
-| **7. 安全页面** | `MainWindow::buildSecurityPage` + `KeygenDialog` | 全部状态由运行期真实数据实时驱动：私钥安全模式（实际 OS CSPRNG 类型）、公钥搜索模式（当前 `P0` 指纹）、本地离线还原状态、GPU 命中独立验证通过/失败计数、编译期零网络状态、安全导出提示与一键内置自检运行器 |
+| **4. 搜索控制与菜单栏** | `MainWindow::buildTopControlBar` + `setupMenuBar` | 精简 Apple 风格顶栏（状态胶囊 + 可点击密钥胶囊 + 开始/暂停/恢复/停止）配合标准桌面菜单栏（支持 `Ctrl+R` / `Ctrl+S` / `Ctrl+O` 快捷键、清空结果与仅公开配置 JSON 保存/加载） |
+| **5. 命中结果与安全取钥** | `MainWindow::buildResultsPage` + `HitDetailDialog` + `OfflineRecoverDialog` | 6 列表格默认隐藏私钥且绝不进日志；阶段 3 弹窗自动回填本次会话 `base_key_*.json` 路径（仅记路径不存私钥）与带时间戳不重名导出路径，离线双路径校验后支持**一键复制 64 位纯私钥（30 秒后按 SHA-256 自动清剪贴板）**、临时显示/隐藏、独占导出 JSON 与一键打开文件夹 |
+| **6. 参数与运行日志** | `MainWindow::buildSettingsPage` | 普通模式隐藏复杂参数；高级模式展开 GPU 工作组 (`work`)、Kernel 批次 (`inverse-multiple`)、`inverse-size`、`work-max`、缓存配置、CPU 线程数与一键实测自动调优；附带分级脱敏实时日志 |
+| **7. 安全中心与自检** | `MainWindow::buildSecurityPage` + `KeygenDialog` | 全部状态由运行期真实数据实时驱动（实际 OS CSPRNG、当前 `P0` 指纹、离线还原与独立验证计数、编译期零网络状态），提供一键准备本地密钥（存放在可写用户文档目录 `TronAddressGen_Keys`）与内置自检运行器 |
 
 ---
 

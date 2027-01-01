@@ -271,6 +271,62 @@ private slots:
 		QCOMPARE(result.failed, 0);
 		QVERIFY(result.passed >= 27);
 	}
+
+	void testQuickKeygenAndTransientRecovery() {
+		QTemporaryDir tmp;
+		QVERIFY(tmp.isValid());
+		SearchController ctrl;
+
+		QString k1, p1, k2, p2, err;
+		QVERIFY2(ctrl.quickGenerateBaseKeypairInDir(tmp.path(), k1, p1, err), qPrintable(err));
+		QVERIFY(QFile::exists(k1));
+		QVERIFY(QFile::exists(p1));
+		QCOMPARE(ctrl.lastGeneratedKeyPath(), k1);
+
+		// Second quick generate in the same second must pick a unique non-colliding filename
+		QVERIFY2(ctrl.quickGenerateBaseKeypairInDir(tmp.path(), k2, p2, err), qPrintable(err));
+		QVERIFY(k1 != k2);
+		QVERIFY(p1 != p2);
+		QCOMPARE(ctrl.lastGeneratedKeyPath(), k2);
+
+		// Switching to external public key file must clear session lastGeneratedKeyPath to avoid mismatch
+		QVERIFY2(ctrl.loadPublicKeyFromFile(p1, err), qPrintable(err));
+		QVERIFY(ctrl.lastGeneratedKeyPath().isEmpty());
+
+		// Run a quick 1-hit CPU search and test recoverKeysTransient + exportRecoveredRecordsExclusive
+		QVector<GuiHitItem> hits;
+		bool finished = false;
+		connect(&ctrl, &SearchController::hitVerified, this, [&](const GuiHitItem &h) { hits.push_back(h); });
+		connect(&ctrl, &SearchController::searchFinished, this, [&](bool, const QString &) { finished = true; });
+
+		GuiRuleSpec rule;
+		rule.ruleType = "suffix";
+		rule.suffix = "8";
+		GuiSearchSettings s;
+		s.backend = "cpu";
+		s.cpuThreads = 2;
+		s.quitCount = 1;
+		QVERIFY2(ctrl.startSearch({rule}, s, err), qPrintable(err));
+		QTRY_VERIFY_WITH_TIMEOUT(finished, 10000);
+		ctrl.waitForStop();
+		QCOMPARE(hits.size(), 1);
+
+		std::vector<tron::RecoveredKeyRecord> recovered;
+		QVERIFY2(ctrl.recoverKeysTransient(k1, QByteArray(), hits, recovered, err), qPrintable(err));
+		QCOMPARE(recovered.size(), static_cast<size_t>(1));
+		QVERIFY(recovered[0].verified);
+
+		// Independent crypto re-derivation check
+		const auto pub = tron::derivePublicKey(recovered[0].privateKey);
+		QVERIFY(pub.has_value());
+		QCOMPARE(QString::fromStdString(tron::publicKeyToTronAddress(*pub)), hits[0].address);
+
+		const QString uniqueExp = SearchController::makeUniqueJsonFilePath(tmp.path(), "final_keys");
+		QString summary;
+		QVERIFY2(ctrl.exportRecoveredRecordsExclusive(uniqueExp, recovered, summary, err), qPrintable(err));
+		QVERIFY(QFile::exists(uniqueExp));
+		recovered.clear();
+	}
 };
 
 QTEST_MAIN(TronGuiTest)

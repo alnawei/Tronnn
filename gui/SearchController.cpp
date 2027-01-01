@@ -3,12 +3,14 @@
 #include "CryptoSecure.hpp"
 #include "TronAddress.hpp"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
+#include <QStandardPaths>
 
 #include <algorithm>
 #include <cmath>
@@ -302,11 +304,44 @@ GuiHardwareOverview SearchController::refreshHardware(bool includeOpenclCpu) {
 	return m_hardware;
 }
 
+QString SearchController::defaultKeyWorkspaceDir() {
+	QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+	if (docs.isEmpty()) {
+		docs = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
+	}
+	if (docs.isEmpty()) {
+		docs = QDir::currentPath();
+	}
+	return QDir(docs).filePath("TronAddressGen_Keys");
+}
+
+QString SearchController::makeUniqueJsonFilePath(const QString &directory, const QString &filePrefix) {
+	const QString baseDir = directory.trimmed().isEmpty() ? defaultKeyWorkspaceDir() : directory.trimmed();
+	const QString stamp = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+	QDir dir(baseDir);
+	QString candidate = dir.filePath(QString("%1_%2.json").arg(filePrefix, stamp));
+	int suffix = 1;
+	while (QFile::exists(candidate)) {
+		candidate = dir.filePath(QString("%1_%2_%3.json").arg(filePrefix, stamp).arg(suffix++));
+	}
+	return candidate;
+}
+
 bool SearchController::generateBaseKeypair(const QString &keyOutPath, const QString &pubOutPath, QString &errorOut) {
 	if (isRunning()) {
 		errorOut = "请先停止当前搜索任务，再更换基础密钥对。";
 		return false;
 	}
+	// Ensure parent directories exist so first-time users never fail on missing folders
+	QFileInfo keyInfo(keyOutPath);
+	QFileInfo pubInfo(pubOutPath);
+	if (!keyInfo.dir().exists()) {
+		keyInfo.dir().mkpath(".");
+	}
+	if (!pubInfo.dir().exists()) {
+		pubInfo.dir().mkpath(".");
+	}
+
 	std::string err;
 	tron::PublicKeyFileData pubData;
 	if (!tron::generateBaseKeypairToFiles(keyOutPath.toStdString(), pubOutPath.toStdString(), &pubData, &err)) {
@@ -317,9 +352,40 @@ bool SearchController::generateBaseKeypair(const QString &keyOutPath, const QStr
 	m_publicKeyData = std::move(pubData);
 	m_hasPublicKey = true;
 	m_publicKeySourcePath = pubOutPath;
+	m_lastGeneratedKeyPath = keyOutPath; // Remembers file path ONLY (NEVER key bytes)
 	emit publicKeyChanged(true, publicKeyHex(), baseAddress(), m_publicKeySourcePath);
 	emitLogSafe("INFO", QString("已使用 %1 离线生成基础密钥对；基础私钥已安全写入独占文件（已从 GUI 内存清零），已加载基础公钥 %2...")
 		.arg(QString::fromStdString(tron::csprngBackendName()), publicKeyHex().left(16)));
+	return true;
+}
+
+bool SearchController::quickGenerateBaseKeypairInDir(
+	const QString &directory,
+	QString &outKeyPath,
+	QString &outPubPath,
+	QString &errorOut) {
+	const QString targetDir = directory.trimmed().isEmpty() ? defaultKeyWorkspaceDir() : directory.trimmed();
+	QDir dir(targetDir);
+	if (!dir.exists() && !dir.mkpath(".")) {
+		errorOut = QString("无法创建本地密钥目录：%1").arg(targetDir);
+		return false;
+	}
+
+	const QString stamp = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+	QString keyCandidate = dir.filePath(QString("base_key_%1.json").arg(stamp));
+	QString pubCandidate = dir.filePath(QString("base_pub_%1.json").arg(stamp));
+	int suffix = 1;
+	while (QFile::exists(keyCandidate) || QFile::exists(pubCandidate)) {
+		keyCandidate = dir.filePath(QString("base_key_%1_%2.json").arg(stamp).arg(suffix));
+		pubCandidate = dir.filePath(QString("base_pub_%1_%2.json").arg(stamp).arg(suffix));
+		++suffix;
+	}
+
+	if (!generateBaseKeypair(keyCandidate, pubCandidate, errorOut)) {
+		return false;
+	}
+	outKeyPath = keyCandidate;
+	outPubPath = pubCandidate;
 	return true;
 }
 
@@ -332,6 +398,7 @@ bool SearchController::loadPublicKeyFromFile(const QString &pubFilePath, QString
 		m_publicKeyData = tron::loadPublicKeyFile(pubFilePath.toStdString());
 		m_hasPublicKey = true;
 		m_publicKeySourcePath = pubFilePath;
+		m_lastGeneratedKeyPath.clear();
 		emit publicKeyChanged(true, publicKeyHex(), baseAddress(), m_publicKeySourcePath);
 		emitLogSafe("INFO", QString("已加载基础公钥文件（不含私钥）：%1...").arg(publicKeyHex().left(16)));
 		return true;
@@ -357,24 +424,21 @@ bool SearchController::setPublicKeyFromHex(const QString &pubHex, QString &error
 	m_publicKeyData.baseAddress = tron::publicKeyToTronAddress(*pt);
 	m_hasPublicKey = true;
 	m_publicKeySourcePath = "(手动输入公钥)";
+	m_lastGeneratedKeyPath.clear();
 	emit publicKeyChanged(true, publicKeyHex(), baseAddress(), m_publicKeySourcePath);
 	emitLogSafe("INFO", QString("已加载手动指定的基础公钥：%1...").arg(publicKeyHex().left(16)));
 	return true;
 }
 
-bool SearchController::recoverAndExportKeys(
+bool SearchController::recoverKeysTransient(
 	const QString &keyFilePath,
 	const QByteArray &inlinePrivateKeyHexUtf8,
 	const QVector<GuiHitItem> &hitsToRecover,
-	const QString &exportPath,
-	QString &summaryOut,
+	std::vector<tron::RecoveredKeyRecord> &outRecovered,
 	QString &errorOut) {
+	outRecovered.clear();
 	if (hitsToRecover.isEmpty()) {
 		errorOut = "未选择任何待还原的命中记录。";
-		return false;
-	}
-	if (exportPath.trimmed().isEmpty()) {
-		errorOut = "必须明确指定导出私钥的目标文件路径（禁止覆盖已有文件）。";
 		return false;
 	}
 
@@ -416,9 +480,10 @@ bool SearchController::recoverAndExportKeys(
 		targets.push_back(std::move(rec));
 	}
 
-	std::vector<tron::RecoveredKeyRecord> recovered;
-	if (!tron::recoverSearchHitsOffline(baseKey, targets, recovered, &err)) {
-		baseKey.wipe();
+	const bool ok = tron::recoverSearchHitsOffline(baseKey, targets, outRecovered, &err);
+	baseKey.wipe();
+	if (!ok) {
+		outRecovered.clear();
 		m_lastRecoveryStatus = QString("最近一次离线还原失败：%1").arg(QString::fromStdString(err));
 		emit recoveryStatusUpdated(m_lastRecoveryStatus);
 		emitLogSafe("ERROR", m_lastRecoveryStatus);
@@ -426,28 +491,65 @@ bool SearchController::recoverAndExportKeys(
 		return false;
 	}
 
+	m_lastRecoveryStatus = QString("最近还原成功：%1 条（%2，双路径校验 PASS）")
+		.arg(outRecovered.size())
+		.arg(QString::fromStdString(tron::currentLocalTimestamp()));
+	emit recoveryStatusUpdated(m_lastRecoveryStatus);
+	emitLogSafe("INFO", QString("已完成 %1 条命中记录的本地离线双路径还原复核（私钥未记录于日志）。").arg(outRecovered.size()));
+	return true;
+}
+
+bool SearchController::exportRecoveredRecordsExclusive(
+	const QString &exportPath,
+	const std::vector<tron::RecoveredKeyRecord> &records,
+	QString &summaryOut,
+	QString &errorOut) {
+	if (records.empty()) {
+		errorOut = "没有可导出的已验证私钥记录。";
+		return false;
+	}
+	if (exportPath.trimmed().isEmpty()) {
+		errorOut = "必须明确指定导出私钥的目标文件路径（禁止覆盖已有文件）。";
+		return false;
+	}
+
+	QFileInfo expInfo(exportPath.trimmed());
+	if (!expInfo.dir().exists()) {
+		expInfo.dir().mkpath(".");
+	}
+
 	try {
-		tron::exportRecoveredKeysExclusive(exportPath.toStdString(), recovered);
+		tron::exportRecoveredKeysExclusive(exportPath.trimmed().toStdString(), records);
 	} catch (const std::exception &e) {
-		baseKey.wipe();
-		recovered.clear();
 		errorOut = QString("导出私钥文件失败：%1").arg(QString::fromUtf8(e.what()));
 		return false;
 	}
 
-	const size_t count = recovered.size();
-	baseKey.wipe();
-	recovered.clear();
-
-	summaryOut = QString("离线还原与双路径独立校验通过（共 %1 条），已安全导出至：%2（独占写入、限权保护，内存中敏感数据已清零）。")
-		.arg(count)
-		.arg(exportPath);
-	m_lastRecoveryStatus = QString("最近还原成功：%1 条（%2，双路径校验 PASS）")
-		.arg(count)
-		.arg(QString::fromStdString(tron::currentLocalTimestamp()));
-	emit recoveryStatusUpdated(m_lastRecoveryStatus);
-	emitLogSafe("INFO", QString("已完成 %1 条命中记录的离线还原与独占安全导出（私钥未记录于日志）。").arg(count));
+	summaryOut = QString("离线还原与双路径独立校验通过（共 %1 条），已安全导出至：%2（独占写入、限权保护，内存中敏感数据将在关闭窗口后清零）。")
+		.arg(records.size())
+		.arg(exportPath.trimmed());
+	emitLogSafe("INFO", QString("已独占导出 %1 条已复核私钥至目标文件（私钥未记录于日志）。").arg(records.size()));
 	return true;
+}
+
+bool SearchController::recoverAndExportKeys(
+	const QString &keyFilePath,
+	const QByteArray &inlinePrivateKeyHexUtf8,
+	const QVector<GuiHitItem> &hitsToRecover,
+	const QString &exportPath,
+	QString &summaryOut,
+	QString &errorOut) {
+	if (exportPath.trimmed().isEmpty()) {
+		errorOut = "必须明确指定导出私钥的目标文件路径（禁止覆盖已有文件）。";
+		return false;
+	}
+	std::vector<tron::RecoveredKeyRecord> recovered;
+	if (!recoverKeysTransient(keyFilePath, inlinePrivateKeyHexUtf8, hitsToRecover, recovered, errorOut)) {
+		return false;
+	}
+	const bool ok = exportRecoveredRecordsExclusive(exportPath, recovered, summaryOut, errorOut);
+	recovered.clear(); // SecretKey32 RAII wipe
+	return ok;
 }
 
 bool SearchController::exportPublicHitsJsonl(const QString &path, const QVector<GuiHitItem> &hits, QString &errorOut) const {
